@@ -431,8 +431,13 @@ function serveFile(res, abs) {
       send(res, 404, 'Not Found', { 'Content-Type': 'text/plain; charset=utf-8' });
       return;
     }
-    const type = MIME[path.extname(abs).toLowerCase()] || 'application/octet-stream';
-    res.writeHead(200, { 'Content-Type': type, 'Content-Length': stat.size, 'Cache-Control': 'max-age=3600' });
+    const ext = path.extname(abs).toLowerCase();
+    const type = MIME[ext] || 'application/octet-stream';
+    // 页面文件每次校验新鲜度（改完代码刷新即生效）；媒体保留长缓存（内容不可变）
+    const cache = (ext === '.jpg' || ext === '.jpeg' || ext === '.png' || ext === '.gif' || ext === '.webp')
+      ? 'max-age=86400'
+      : 'no-cache';
+    res.writeHead(200, { 'Content-Type': type, 'Content-Length': stat.size, 'Cache-Control': cache });
     fs.createReadStream(abs).pipe(res);
   });
 }
