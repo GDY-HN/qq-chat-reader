@@ -1,0 +1,9 @@
+*.log
+_shots/
+_tmp*
+docs/images/
+docs/验收记录-*.md
+docs/A01-抽检清单.md
+docs/task-brief.md
+docs/傻瓜操作手册.md
+data/

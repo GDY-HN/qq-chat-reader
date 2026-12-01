@@ -1,0 +1,729 @@
+#!/usr/bin/env node
+/*
+ * 群聊阅读器 · 本地服务器
+ *
+ * 零依赖，只用 Node 内置模块。
+ *   静态：public/
+ *   头像：data/avatars/<任意>_<uin>.jpg  →  /avatars/<uin>.jpg
+ *   接口：
+ *     GET  /api/status          当前会话摘要 + 头像可用性
+ *     GET  /api/scan-exports    扫描本机 QQChatExporter 导出目录
+ *     POST /api/import-export   { path } 导入一个导出目录
+ *     GET  /api/messages        分页取消息 ?offset=0&limit=300
+ *     GET  /api/locate          按消息 id 找位置 ?id=xxx
+ *
+ * 用法：node server.js [--port 4173]
+ */
+'use strict';
+
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const QceImporter = require('./lib/qce-importer.js');
+const SearchCore = require('./public/search-core.js');
+const { findDefaultZip, unpackAvatars, countAvatars } = require('./lib/avatar-unpack.js');
+
+const PUBLIC = path.join(__dirname, 'public');
+const DATA = path.join(__dirname, 'data');
+const AVATARS = path.join(DATA, 'avatars');
+const DEFAULT_PORT = 4173;
+const MAX_PORT_TRIES = 20;
+
+const EXPORT_ROOTS = [
+  path.join(os.homedir(), 'Documents', 'QQChatExporter', 'exports'),
+  path.join(os.homedir(), 'Documents', 'QQChatExporter', 'Exports')
+];
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+  '.md': 'text/markdown; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2'
+};
+
+/* ---------------- 会话状态（内存 + 磁盘缓存） ---------------- */
+
+const SESSION_FILE = path.join(DATA, 'session.json');
+const SESSION_VERSION = 1;
+
+let session = null; // { conversation, report, indexById, importedAt, path }
+
+/** 把当前会话写到 data/session.json，下次启动直接读回来 */
+function persistSession() {
+  if (!session) return;
+  try {
+    fs.mkdirSync(DATA, { recursive: true });
+    const payload = {
+      v: SESSION_VERSION,
+      importedAt: session.importedAt,
+      path: session.path,
+      report: session.report,
+      conversation: session.conversation
+    };
+    fs.writeFileSync(SESSION_FILE, JSON.stringify(payload));
+  } catch (e) {
+    console.warn('  缓存会话失败（不影响本次使用）：' + e.message);
+  }
+}
+
+/** 启动时恢复上次导入的会话 */
+function restoreSession() {
+  if (!fs.existsSync(SESSION_FILE)) return false;
+  try {
+    const data = JSON.parse(fs.readFileSync(SESSION_FILE, 'utf8'));
+    if (!data || data.v !== SESSION_VERSION) return false;
+    if (!data.conversation || !Array.isArray(data.conversation.messages)) return false;
+    const indexById = Object.create(null);
+    data.conversation.messages.forEach((m, i) => { indexById[m.id] = i; });
+    session = {
+      conversation: data.conversation,
+      report: data.report,
+      indexById,
+      importedAt: data.importedAt,
+      path: data.path
+    };
+    // 恢复媒体索引：session.json 里的 src 指向 /media/*，索引不重建会全部 404
+    if (session.path) {
+      try {
+        const m = buildMediaIndex(session.path);
+        mediaIndex = m.index;
+        mediaRoot = m.root;
+      } catch { /* 媒体目录缺失时保留占位 */ }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/* ---------------- 头像 ---------------- */
+
+let avatarMap = null;
+
+function scanAvatars() {
+  const map = Object.create(null);
+  if (!fs.existsSync(AVATARS)) return map;
+  for (const f of fs.readdirSync(AVATARS)) {
+    const m = /_(\d+)\.(jpg|jpeg|png|webp|gif)$/i.exec(f);
+    if (m) map[m[1]] = f;
+  }
+  return map;
+}
+
+/* ---------------- 导出目录扫描 ---------------- */
+
+function looksLikeExportDir(dir) {
+  try {
+    if (fs.existsSync(path.join(dir, 'data', 'chunks'))) return true; // 现代 HTML 分块导出
+    const entries = fs.readdirSync(dir);
+    if (entries.indexOf('manifest.json') >= 0) return true;
+    if (entries.indexOf('chunks') >= 0) return true;
+    return entries.some((f) => /\.jsonl$/i.test(f));
+  } catch {
+    return false;
+  }
+}
+
+function scanExports() {
+  const found = [];
+  const seenDirs = new Set();
+  for (const root of EXPORT_ROOTS) {
+    if (!fs.existsSync(root)) continue;
+    let entries;
+    try {
+      entries = fs.readdirSync(root, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const e of entries) {
+      if (!e.isDirectory()) continue;
+      const dir = path.join(root, e.name);
+      const key = dir.toLowerCase();
+      if (seenDirs.has(key)) continue;
+      if (!looksLikeExportDir(dir)) continue;
+      seenDirs.add(key);
+      let manifest = null;
+      try {
+        manifest = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
+      } catch { /* 没有 manifest 的目录也列出来 */ }
+      found.push({
+        path: dir,
+        name: e.name,
+        hasManifest: !!manifest,
+        totalMessages: manifest && manifest.statistics ? manifest.statistics.totalMessages : null,
+        timeRange: manifest && manifest.statistics ? manifest.statistics.timeRange : null,
+        chatName: manifest && manifest.chatInfo ? manifest.chatInfo.name : null
+      });
+    }
+  }
+  return found;
+}
+
+/* ---------------- 导入 ---------------- */
+
+function readExportDir(dir) {
+  // 只接受扫描得到的目录，挡住任意路径读取
+  const allowed = scanExports().map((x) => x.path);
+  if (allowed.indexOf(dir) < 0) {
+    throw new Error('这个目录不在已扫描到的导出列表里，为安全起见拒绝读取');
+  }
+
+  // 优先：现代 HTML 分块格式（自带图片路径，data/manifest.json + data/chunks/*.js）
+  const modernManifest = path.join(dir, 'data', 'manifest.json');
+  const modernChunksDir = path.join(dir, 'data', 'chunks');
+  if (fs.existsSync(modernManifest) && fs.existsSync(modernChunksDir)) {
+    let modernMeta;
+    try {
+      modernMeta = JSON.parse(fs.readFileSync(modernManifest, 'utf8'));
+    } catch (e) {
+      throw new Error('data/manifest.json 解析失败：' + e.message);
+    }
+    const chunkFiles = fs.readdirSync(modernChunksDir)
+      .filter((f) => /\.js$/i.test(f))
+      .sort()
+      .map((f) => ({ name: f, text: fs.readFileSync(path.join(modernChunksDir, f), 'utf8') }));
+    if (!chunkFiles.length) throw new Error('data/chunks 里没有分块文件');
+    const parsed = QceImporter.parseModernChunks(chunkFiles, modernMeta);
+    parsed.report.format = 'qce-modern-html-chunked';
+    return parsed;
+  }
+
+  let manifest = null;
+  const manifestPath = path.join(dir, 'manifest.json');
+  if (fs.existsSync(manifestPath)) {
+    try {
+      manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    } catch (e) {
+      throw new Error('manifest.json 解析失败：' + e.message);
+    }
+  }
+
+  // 收集数据文件：优先 chunks/*.jsonl，其次根目录 *.jsonl，最后单个 *.json
+  const files = [];
+  const chunksDir = path.join(dir, 'chunks');
+  const pick = (d) => {
+    if (!fs.existsSync(d)) return [];
+    return fs.readdirSync(d)
+      .filter((f) => /\.(jsonl|json)$/i.test(f))
+      .sort()
+      .map((f) => path.join(d, f));
+  };
+
+  let sources = pick(chunksDir);
+  if (!sources.length) sources = pick(dir).filter((p) => path.basename(p) !== 'manifest.json');
+
+  const jsonlSources = sources.filter((p) => /\.jsonl$/i.test(p));
+  const jsonSources = sources.filter((p) => /\.json$/i.test(p));
+
+  if (jsonlSources.length) {
+    const texts = jsonlSources.map((p) => ({ name: path.basename(p), text: fs.readFileSync(p, 'utf8') }));
+    return QceImporter.parseQceChunks(texts, manifest);
+  }
+
+  if (jsonSources.length) {
+    const raw = fs.readFileSync(jsonSources[0], 'utf8');
+    let json;
+    try {
+      json = JSON.parse(raw);
+    } catch (e) {
+      throw new Error('JSON 解析失败：' + e.message);
+    }
+    const selfUid = manifest && manifest.chatInfo ? manifest.chatInfo.selfUid : '';
+    return QceImporter.parseAggregateJson(json, selfUid);
+  }
+
+  throw new Error('这个目录里没找到 .jsonl 或 .json 数据文件');
+}
+
+/**
+ * 头像目录空着就自动从默认位置找 zip 解一次。
+ * 失败不阻止服务器启动。
+ */
+function ensureAvatars() {
+  const have = countAvatars(AVATARS);
+  if (have > 0) return have;
+  const zip = findDefaultZip();
+  if (!zip) return 0;
+  try {
+    console.log('  第一次运行，正在准备群头像……');
+    const r = unpackAvatars(zip, AVATARS);
+    console.log('  已准备 ' + r.written + ' 个头像');
+    return r.written;
+  } catch (e) {
+    console.log('  头像准备失败（不影响使用）：' + e.message);
+    return 0;
+  }
+}
+
+/* ---------------- 媒体资源（图片/视频原件） ---------------- */
+
+// 导入时构建：文件名 → 绝对路径
+let mediaIndex = null;
+let mediaRoot = null;
+
+const MEDIA_DIR_NAMES = ['resources', 'media', 'images', 'files', 'Resources'];
+
+function walkFiles(dir, out, depth) {
+  if (depth > 4) return;
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const e of entries) {
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) walkFiles(p, out, depth + 1);
+    else out.push(p);
+  }
+}
+
+/**
+ * 在导出目录里找媒体文件夹，建「文件名 → 路径」索引。
+ * 优先当前导出目录，其次导出根目录（HTML 导出与 JSONL 分开存放时）。
+ */
+function buildMediaIndex(exportDir) {
+  const index = Object.create(null);
+  const roots = [];
+
+  function pushIfExists(base) {
+    for (const name of MEDIA_DIR_NAMES) {
+      const d = path.join(base, name);
+      if (fs.existsSync(d)) roots.push(d);
+    }
+  }
+
+  // 1) 当前导入目录下
+  pushIfExists(exportDir);
+
+  // 2) 导出根目录下，以及它的一级子目录里（HTML 导出通常单独一个文件夹）
+  for (const root of EXPORT_ROOTS) {
+    if (!fs.existsSync(root)) continue;
+    pushIfExists(root);
+    let subs = [];
+    try {
+      subs = fs.readdirSync(root, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const s of subs) {
+      if (s.isDirectory()) pushIfExists(path.join(root, s.name));
+    }
+  }
+
+  if (!roots.length) return { index: null, root: null, count: 0 };
+
+  const seenDirs = new Set();
+  const files = [];
+  roots.forEach((r) => {
+    const key = r.toLowerCase();
+    if (seenDirs.has(key)) return;
+    seenDirs.add(key);
+    walkFiles(r, files, 0);
+  });
+
+  for (const f of files) {
+    const base = path.basename(f).toLowerCase();
+    if (!index[base]) index[base] = f;
+    // 去扩展名的形式，方便 md5 命名匹配
+    const stem = base.replace(/\.[^.]+$/, '');
+    if (stem && !index['#' + stem]) index['#' + stem] = f;
+    // QCE 的 HTML 资源命名：<md5小写>_<MD5大写>.<ext>，取前面的 32 位 hex
+    const md5m = /^([0-9a-f]{32})(?:_|$)/.exec(stem);
+    if (md5m && !index['m:' + md5m[1]]) index['m:' + md5m[1]] = f;
+  }
+  return { index, root: roots[0], count: seenDirs.size };
+}
+
+/** 给图片/视频元素挂上可访问地址，命中不到就保留占位 */
+function attachMedia(conversation, index) {
+  const stat = { hit: 0, miss: 0 };
+  if (!index) {
+    conversation.messages.forEach((m) => {
+      (m.elements || []).forEach((e) => {
+        if (e.type === 'image' || e.type === 'video') stat.miss++;
+      });
+    });
+    return stat;
+  }
+
+  conversation.messages.forEach((m) => {
+    (m.elements || []).forEach((e) => {
+      if (e.type !== 'image' && e.type !== 'video') return;
+      const name = String(e.name || '').toLowerCase();
+      const stem = name.replace(/\.[^.]+$/, '');
+      const md5 = String(e.md5 || '').toLowerCase();
+      const resource = String(e.resource || '');
+      const resBase = resource ? resource.split('/').pop().toLowerCase() : '';
+      let file = null;
+      if (md5) file = index['m:' + md5] || null;
+      if (!file && resBase) file = index[resBase] || null;
+      if (!file) file = index[name] || (stem ? index['#' + stem] : null);
+      if (file) {
+        e.src = '/media/' + encodeURIComponent(path.basename(file));
+        stat.hit++;
+      } else {
+        stat.miss++;
+      }
+    });
+  });
+  return stat;
+}
+
+/* ---------------- HTTP 工具 ---------------- */
+
+function send(res, status, body, headers) {
+  res.writeHead(status, Object.assign({ 'Cache-Control': 'no-store' }, headers));
+  res.end(body);
+}
+
+function sendJson(res, status, obj) {
+  send(res, status, JSON.stringify(obj), { 'Content-Type': 'application/json; charset=utf-8' });
+}
+
+function readBody(req, limitBytes) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > (limitBytes || 1024 * 1024)) {
+        reject(new Error('请求体过大'));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+function resolveInside(base, urlPath) {
+  let decoded;
+  try {
+    decoded = decodeURIComponent(urlPath);
+  } catch {
+    return null;
+  }
+  const clean = decoded.split('?')[0].split('#')[0].replace(/\\/g, '/');
+  const rel = clean.replace(/^\/+/, '');
+  const abs = path.resolve(base, rel);
+  const baseWithSep = base.endsWith(path.sep) ? base : base + path.sep;
+  if (abs !== base && !abs.startsWith(baseWithSep)) return null;
+  return abs;
+}
+
+function serveFile(res, abs) {
+  fs.stat(abs, (err, stat) => {
+    if (err || !stat.isFile()) {
+      send(res, 404, 'Not Found', { 'Content-Type': 'text/plain; charset=utf-8' });
+      return;
+    }
+    const type = MIME[path.extname(abs).toLowerCase()] || 'application/octet-stream';
+    res.writeHead(200, { 'Content-Type': type, 'Content-Length': stat.size, 'Cache-Control': 'max-age=3600' });
+    fs.createReadStream(abs).pipe(res);
+  });
+}
+
+/* ---------------- 路由 ---------------- */
+
+async function handleApi(req, res, pathname, query) {
+  if (req.method === 'GET' && pathname === '/api/status') {
+    sendJson(res, 200, {
+      ok: true,
+      avatarCount: avatarMap ? Object.keys(avatarMap).length : 0,
+      exportRoots: EXPORT_ROOTS.filter((p) => fs.existsSync(p)),
+      session: session
+        ? {
+            id: session.conversation.id,
+            title: session.conversation.title,
+            total: session.conversation.total,
+            source: session.conversation.source,
+            importedAt: session.importedAt,
+            path: session.path,
+            report: session.report
+          }
+        : null
+    });
+    return true;
+  }
+
+  if (req.method === 'GET' && pathname === '/api/scan-exports') {
+    if (!avatarMap) avatarMap = scanAvatars();
+    sendJson(res, 200, { ok: true, dirs: scanExports(), roots: EXPORT_ROOTS });
+    return true;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/import-export') {
+    let body;
+    try {
+      body = JSON.parse(await readBody(req, 1024 * 1024));
+    } catch (e) {
+      sendJson(res, 400, { ok: false, error: '请求体不是合法 JSON：' + e.message });
+      return true;
+    }
+    const dir = body && body.path;
+    if (!dir) {
+      sendJson(res, 400, { ok: false, error: '缺少 path 参数' });
+      return true;
+    }
+
+    const started = Date.now();
+    let result;
+    try {
+      result = readExportDir(dir);
+    } catch (e) {
+      sendJson(res, 400, { ok: false, error: e.message });
+      return true;
+    }
+
+    const indexById = Object.create(null);
+    result.conversation.messages.forEach((m, i) => { indexById[m.id] = i; });
+
+    // 媒体：找图片/视频原件并挂上地址
+    const media = buildMediaIndex(dir);
+    mediaIndex = media.index;
+    mediaRoot = media.root;
+    const mediaStat = attachMedia(result.conversation, media.index);
+    result.report.mediaFileCount = media.count;
+    result.report.mediaHit = mediaStat.hit;
+    result.report.mediaMiss = mediaStat.miss;
+
+    session = {
+      conversation: result.conversation,
+      report: result.report,
+      indexById: indexById,
+      importedAt: new Date().toISOString(),
+      path: dir
+    };
+    persistSession();
+
+    const elapsed = Date.now() - started;
+    sendJson(res, 200, {
+      ok: true,
+      elapsedMs: elapsed,
+      conversation: {
+        id: result.conversation.id,
+        title: result.conversation.title,
+        source: result.conversation.source,
+        total: result.conversation.total
+      },
+      report: result.report
+    });
+    return true;
+  }
+
+  if (req.method === 'GET' && pathname === '/api/messages') {
+    if (!session) {
+      sendJson(res, 200, { ok: true, session: null, messages: [], total: 0, offset: 0 });
+      return true;
+    }
+    const offset = Math.max(0, parseInt(query.get('offset') || '0', 10) || 0);
+    const limit = Math.min(1000, Math.max(1, parseInt(query.get('limit') || '300', 10) || 300));
+    const all = session.conversation.messages;
+    sendJson(res, 200, {
+      ok: true,
+      total: all.length,
+      offset: offset,
+      messages: all.slice(offset, offset + limit)
+    });
+    return true;
+  }
+
+  if (req.method === 'GET' && pathname === '/api/locate') {
+    if (!session) {
+      sendJson(res, 200, { ok: true, index: -1 });
+      return true;
+    }
+    const id = query.get('id') || '';
+    const index = session.indexById[id];
+    sendJson(res, 200, { ok: true, index: index == null ? -1 : index });
+    return true;
+  }
+
+  if (req.method === 'GET' && pathname === '/api/senders') {
+    if (!session) {
+      sendJson(res, 200, { ok: true, senders: [] });
+      return true;
+    }
+    sendJson(res, 200, { ok: true, senders: SearchCore.senderCounts(session.conversation.messages).slice(0, 500) });
+    return true;
+  }
+
+  if (req.method === 'GET' && pathname === '/api/search') {
+    if (!session) {
+      sendJson(res, 200, { ok: true, total: 0, hits: [], offset: 0, limit: 0 });
+      return true;
+    }
+    const started = Date.now();
+    const result = SearchCore.searchMessages(session.conversation.messages, {
+      q: query.get('q') || '',
+      sender: query.get('sender') || '',
+      type: query.get('type') || 'all',
+      dateFrom: query.get('dateFrom') || '',
+      dateTo: query.get('dateTo') || ''
+    });
+    const offset = Math.max(0, parseInt(query.get('offset') || '0', 10) || 0);
+    const limit = Math.min(200, Math.max(1, parseInt(query.get('limit') || '50', 10) || 50));
+    sendJson(res, 200, {
+      ok: true,
+      total: result.total,
+      offset: offset,
+      limit: limit,
+      hits: result.hits.slice(offset, offset + limit),
+      elapsedMs: Date.now() - started
+    });
+    return true;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/clear') {
+    session = null;
+    try { fs.rmSync(SESSION_FILE, { force: true }); } catch { /* ignore */ }
+    sendJson(res, 200, { ok: true });
+    return true;
+  }
+
+  return false;
+}
+
+const server = http.createServer(async (req, res) => {
+  const parsed = new URL(req.url || '/', 'http://localhost');
+  const pathname = parsed.pathname;
+  const query = parsed.searchParams;
+
+  // 媒体原件（图片 / 视频）
+  if (pathname.startsWith('/media/')) {
+    let name = '';
+    try {
+      name = decodeURIComponent(pathname.slice('/media/'.length));
+    } catch {
+      send(res, 400, 'Bad Request', { 'Content-Type': 'text/plain; charset=utf-8' });
+      return;
+    }
+    const abs = mediaIndex && mediaIndex[String(name).toLowerCase()];
+    if (!abs) {
+      send(res, 404, 'media not found', { 'Content-Type': 'text/plain; charset=utf-8' });
+      return;
+    }
+    serveFile(res, abs);
+    return;
+  }
+
+  // 头像
+  if (pathname.startsWith('/avatars/')) {
+    if (!avatarMap) avatarMap = scanAvatars();
+    const file = pathname.slice('/avatars/'.length);
+    const uinMatch = /^(\d+)\.(jpg|jpeg|png|webp|gif)$/i.exec(file);
+    if (uinMatch) {
+      const real = avatarMap[uinMatch[1]];
+      if (real) {
+        serveFile(res, path.join(AVATARS, real));
+        return;
+      }
+      send(res, 404, 'avatar not found', { 'Content-Type': 'text/plain; charset=utf-8' });
+      return;
+    }
+    // 也允许直接按文件名取（限定在 data/avatars 内）
+    const abs = resolveInside(AVATARS, file);
+    if (!abs) {
+      send(res, 403, 'Forbidden', { 'Content-Type': 'text/plain; charset=utf-8' });
+      return;
+    }
+    serveFile(res, abs);
+    return;
+  }
+
+  // 接口
+  if (pathname.startsWith('/api/')) {
+    try {
+      const handled = await handleApi(req, res, pathname, query);
+      if (!handled) sendJson(res, 404, { ok: false, error: 'no such api' });
+    } catch (e) {
+      sendJson(res, 500, { ok: false, error: e.message });
+    }
+    return;
+  }
+
+  // 静态（只允许 GET/HEAD）
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    send(res, 405, 'Method Not Allowed', { 'Content-Type': 'text/plain; charset=utf-8' });
+    return;
+  }
+  const abs = resolveInside(PUBLIC, pathname === '/' ? 'index.html' : pathname);
+  if (!abs) {
+    send(res, 403, 'Forbidden', { 'Content-Type': 'text/plain; charset=utf-8' });
+    return;
+  }
+  serveFile(res, abs);
+});
+
+/* ---------------- 启动 ---------------- */
+
+let listenPort = DEFAULT_PORT;
+let listenTries = MAX_PORT_TRIES;
+
+function onListening() {
+  avatarMap = scanAvatars();
+  const n = Object.keys(avatarMap).length;
+  const url = 'http://127.0.0.1:' + listenPort + '/';
+  console.log('');
+  console.log('  群聊阅读器已启动');
+  console.log('  地址：' + url);
+  console.log('  头像：' + (n ? n + ' 个（data/avatars）' : '未准备，放进 data/avatars 后刷新'));
+  const roots = EXPORT_ROOTS.filter((p) => fs.existsSync(p));
+  console.log('  导出目录：' + (roots.length ? roots[0] : '未找到 QQChatExporter 导出目录'));
+  console.log('  停止：Ctrl + C');
+  console.log('');
+
+  // 双击 启动.bat 时自动开浏览器
+  if (process.argv.indexOf('--open') >= 0) {
+    const cmd = process.platform === 'win32'
+      ? `start "" "${url}"`
+      : process.platform === 'darwin'
+        ? `open "${url}"`
+        : `xdg-open "${url}"`;
+    require('child_process').exec(cmd, () => {});
+  }
+}
+
+server.on('error', (err) => {
+  if (err.code === 'EADDRINUSE' && listenTries > 0) {
+    console.log(`端口 ${listenPort} 已被占用（EADDRINUSE），换 ${listenPort + 1} 重试…`);
+    listenTries--;
+    listenPort++;
+    server.listen(listenPort, '127.0.0.1');
+    return;
+  }
+  console.error('启动失败：', err.message);
+  process.exit(1);
+});
+
+server.once('listening', onListening);
+
+const argPort = (() => {
+  const i = process.argv.indexOf('--port');
+  if (i >= 0) {
+    const n = Number(process.argv[i + 1]);
+    if (Number.isInteger(n) && n > 0 && n < 65536) return n;
+  }
+  return DEFAULT_PORT;
+})();
+
+listenPort = argPort;
+ensureAvatars();
+if (restoreSession()) {
+  console.log('  已恢复上次导入：' + session.conversation.title + '（' + session.conversation.total + ' 条）');
+}
+server.listen(listenPort, '127.0.0.1');

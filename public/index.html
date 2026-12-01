@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>群聊阅读器</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body data-skin="qq">
+
+<header class="topbar">
+  <div class="topbar-main">
+    <h1>群聊阅读器</h1>
+    <p class="conv-meta" id="convMeta">还没有载入聊天</p>
+  </div>
+  <div class="topbar-actions">
+    <button class="btn btn-ghost" id="btnBackToChat" type="button" aria-label="切回服务器上的群聊" hidden>切回群聊</button>
+    <button class="btn btn-ghost" id="btnSearch" type="button" aria-label="搜索聊天记录">搜索</button>
+    <button class="btn btn-ghost" id="btnSkin" type="button" aria-label="切换外观">素净外观</button>
+    <button class="btn btn-ghost" id="btnSample" type="button">载入示例</button>
+    <button class="btn btn-primary" id="btnImport" type="button">导入聊天</button>
+  </div>
+</header>
+
+<main class="page">
+  <!-- 空状态 -->
+  <section class="empty" id="emptyState">
+    <div class="empty-inner">
+      <p class="empty-kicker">阶段 A · 可点的页面</p>
+      <h2>按顺序读原文，看到不懂的一句就点它。</h2>
+      <p class="empty-copy">
+        先把群聊文本导进来，逐条按原顺序展示：时间分割、头像、昵称、连续消息合并、
+        自己的发言靠右、引用回复、图片与语音占位。每条消息旁边有「讲讲这句」，
+        点开会在消息下方展开解释，解释可以朗读出来。
+      </p>
+      <p class="empty-copy empty-note">
+        现在只有三条内置示例消息带解释，且标注为示例、非 AI 生成。
+        导入你自己的文本可以正常阅读，但「讲讲这句」会明确提示尚未接入模型。
+      </p>
+      <div class="empty-actions">
+        <button class="btn btn-primary" id="btnSampleEmpty" type="button">载入示例看交互</button>
+        <button class="btn btn-ghost" id="btnImportEmpty" type="button">导入我的文本</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- 导入报告 -->
+  <section class="report" id="report" hidden aria-live="polite"></section>
+
+  <!-- 搜索视图 -->
+  <section class="search-view" id="searchView" hidden aria-label="搜索结果">
+    <div class="search-bar">
+      <input type="search" id="searchQ" class="search-q" placeholder="搜关键词，可留空只筛日期/类型/人" spellcheck="false">
+      <select id="searchType" class="search-select" aria-label="消息类型">
+        <option value="all">全部消息</option>
+        <option value="image">图片</option>
+        <option value="video">视频</option>
+        <option value="file">文件</option>
+        <option value="link">链接</option>
+        <option value="voice">语音</option>
+        <option value="forward">转发</option>
+        <option value="card">卡片</option>
+        <option value="face">表情</option>
+        <option value="system">系统提示</option>
+        <option value="recall">撤回</option>
+      </select>
+      <select id="searchSender" class="search-select" aria-label="发送人">
+        <option value="">全部成员</option>
+      </select>
+      <input type="date" id="searchFrom" class="search-date" aria-label="起始日期">
+      <span class="search-date-sep">至</span>
+      <input type="date" id="searchTo" class="search-date" aria-label="结束日期">
+      <button class="btn btn-primary" id="btnRunSearch" type="button">搜索</button>
+      <button class="btn btn-ghost" id="btnClearSearch" type="button">清空条件</button>
+    </div>
+    <p class="search-meta" id="searchMeta">输入条件后点搜索。</p>
+    <div class="search-results" id="searchResults"></div>
+  </section>
+
+  <!-- 聊天流 -->
+  <section class="stream" id="stream" hidden aria-label="聊天记录"></section>
+
+  <button class="back-to-search" id="btnBackToSearch" type="button" hidden>← 返回搜索结果</button>
+</main>
+
+<footer class="bottombar">
+  <span id="voiceStatus" class="voice-status">正在检测本机中文语音…</span>
+</footer>
+
+<!-- 导入面板 -->
+<dialog class="sheet" id="importSheet">
+  <div class="sheet-inner">
+    <h2 class="sheet-title">导入聊天</h2>
+
+    <div class="sheet-tabs" role="tablist">
+      <button class="tab is-active" type="button" role="tab" data-tab="text" aria-selected="true">粘贴文本 / TXT</button>
+      <button class="tab" type="button" role="tab" data-tab="export" aria-selected="false">接入 QCE 导出</button>
+    </div>
+
+    <div class="tab-panel" data-panel="text">
+      <p class="sheet-help">
+        把群聊原文粘进来，或者选一个 UTF-8 的 TXT 文件。每行形如
+        <code>10:20 阿杰  内容</code>，认不出来格式的行会并进上一条消息。
+      </p>
+      <textarea id="pasteArea" spellcheck="false" placeholder="10:20 阿杰  列表页做好了吗？
+10:21 小林  先用 mock 数据顶上，明天再联调。
+10:22 阿杰  好，我先把页面做好。"></textarea>
+      <div class="sheet-row">
+        <input type="file" id="fileInput" accept=".txt,.log,text/plain" hidden>
+        <button class="btn btn-ghost" id="btnPickFile" type="button">选 TXT 文件</button>
+        <span class="file-name" id="fileName">未选择文件</span>
+      </div>
+      <div class="sheet-actions">
+        <button class="btn btn-ghost" type="button" id="btnCancelImport">取消</button>
+        <button class="btn btn-primary" type="button" id="btnDoImport">开始导入</button>
+      </div>
+    </div>
+
+    <div class="tab-panel" data-panel="export" hidden>
+      <p class="sheet-help">
+        直接读本机 QQChatExporter 的导出目录，保留引用、头像、媒体元数据。
+        这一项需要本地服务器在跑（用 <code>node server.js</code> 启动的那个页面）。
+      </p>
+      <div class="export-list" id="exportList"><span class="export-empty">正在扫描导出目录…</span></div>
+      <div class="sheet-actions">
+        <button class="btn btn-ghost" type="button" id="btnRefreshExports">重新扫描</button>
+        <button class="btn btn-ghost" type="button" id="btnCloseExport">关闭</button>
+      </div>
+    </div>
+  </div>
+</dialog>
+
+<script src="parser.js"></script>
+<script src="search-core.js"></script>
+<script src="sample.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
