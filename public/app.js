@@ -27,6 +27,7 @@
     skin: 'qq',
     imports: [],
     renderCursor: 0,
+    viewOffset: 0,   // 窗口起点：远程会话 messages[0] 对应的全局 index（按天跳转/深页定位的基础）
     renderPrev: null,
     loadingMore: false,
     exhausted: false,
@@ -371,6 +372,7 @@
   function resetRender() {
     dom.stream.textContent = '';
     dom.sentinel = null;   // 清空时哨兵也一并没了，需要重建
+    dom.topSentinel = null;
     state.renderCursor = 0;
     state.renderPrev = null;
     state.exhausted = false;
@@ -391,8 +393,12 @@
   function updateMeta() {
     var conv = state.conversation;
     var parts = [conv.title || '未命名会话'];
-    if (isRemote(conv)) parts.push(conv.messages.length + ' / ' + conv.total + ' 条已载入');
-    else parts.push(conv.messages.length + ' 条消息');
+    if (isRemote(conv)) {
+      var seen = state.viewOffset + state.renderCursor;
+      parts.push(seen + ' / ' + conv.total + ' 条已读');
+    } else {
+      parts.push(conv.messages.length + ' 条消息');
+    }
     dom.convMeta.textContent = parts.join(' · ');
   }
 
@@ -449,6 +455,7 @@
     }
     renderHead();
     resetRender();
+    ensureTopSentinel();
     ensureSentinel();
     appendNext(PAGE_SIZE);
   }
@@ -701,6 +708,18 @@
 
   var sentinelObserver = null;
 
+  function ensureTopSentinel() {
+    if (dom.topSentinel && dom.topSentinel.parentNode) {
+      dom.topSentinel.hidden = !state.conversation || !isRemote(state.conversation) || state.viewOffset <= 0;
+      return;
+    }
+    dom.topSentinel = el('button', {
+      class: 'load-earlier', type: 'button', text: '↑ 加载更早的消息'
+    });
+    dom.topSentinel.addEventListener('click', loadEarlier);
+    dom.stream.insertBefore(dom.topSentinel, dom.stream.firstChild);
+  }
+
   function ensureSentinel() {
     if (dom.sentinel && dom.sentinel.parentNode) return;
     dom.sentinel = el('div', { class: 'load-sentinel' });
@@ -743,7 +762,8 @@
 
     // 还有已加载但没渲染的
     if (state.renderCursor < conv.messages.length) { appendNext(PAGE_SIZE); return; }
-    if (!isRemote(conv) || conv.messages.length >= conv.total) {
+    var windowEnd = state.viewOffset + conv.messages.length;
+    if (!isRemote(conv) || windowEnd >= conv.total) {
       if (!state.exhausted) {
         state.exhausted = true;
         dom.sentinel && dom.sentinel.classList.add('is-end');
@@ -753,7 +773,7 @@
 
     state.loadingMore = true;
     try {
-      var res = await fetch('/api/messages?offset=' + conv.messages.length + '&limit=' + PAGE_SIZE);
+      var res = await fetch('/api/messages?offset=' + windowEnd + '&limit=' + PAGE_SIZE);
       var data = await res.json();
       if (data && data.messages && data.messages.length) {
         conv.messages.push.apply(conv.messages, data.messages);
@@ -764,6 +784,35 @@
     } catch (e) {
       console.warn('续载失败：', e && e.message);
       state.exhausted = true;
+    } finally {
+      state.loadingMore = false;
+    }
+  }
+
+  /* 向上加载更早：窗口向前扩一页，重渲染后回到原第一条（按天回溯用） */
+  async function loadEarlier() {
+    var conv = state.conversation;
+    if (!conv || !isRemote(conv) || state.loadingMore || state.viewOffset <= 0) return;
+    state.loadingMore = true;
+    try {
+      var firstId = conv.messages.length ? conv.messages[0].id : null;
+      var start = Math.max(0, state.viewOffset - PAGE_SIZE);
+      var res = await fetch('/api/messages?offset=' + start + '&limit=' + (state.viewOffset - start));
+      var data = await res.json();
+      if (data && data.messages && data.messages.length) {
+        conv.messages = data.messages.concat(conv.messages);
+        state.viewOffset = start;
+        resetRender();
+        ensureTopSentinel();
+        appendNext(conv.messages.length);
+        ensureSentinel();
+        if (firstId) {
+          var back = dom.stream.querySelector('[data-msg-id="' + cssEscape(firstId) + '"]');
+          if (back) back.scrollIntoView({ block: 'start' });
+        }
+      }
+    } catch (e) {
+      console.warn('向前载入失败：', e && e.message);
     } finally {
       state.loadingMore = false;
     }
@@ -1022,6 +1071,7 @@
       source: 'text',
       messages: parsed.messages
     };
+    state.viewOffset = 0;
     state.openIds = Object.create(null);
     stopSpeak();
     state.speakError = '';
@@ -1070,6 +1120,7 @@
         total: data.conversation.total,
         messages: page.messages || []
       };
+      state.viewOffset = 0;
       state.openIds = Object.create(null);
       stopSpeak();
       state.speakError = '';
@@ -1150,6 +1201,7 @@
       members: s.members,
       messages: s.messages.slice()
     };
+    state.viewOffset = 0;
     dom.report.hidden = true;
     ensureSentinel();
     fullRender();
@@ -1170,6 +1222,9 @@
   /* ---------------- 事件 ---------------- */
 
   function bindEvents() {
+    if (dom.dayJumpDate) dom.dayJumpDate.addEventListener('change', function () {
+      if (dom.dayJumpDate.value) jumpToDay(dom.dayJumpDate.value);
+    });
     if (dom.btnBackToChat) dom.btnBackToChat.addEventListener('click', function () {
       bootFromServer(true).then(function () { dom.btnBackToChat.hidden = true; });
     });
@@ -1374,36 +1429,99 @@
         showReport({ kind: 'warn', lines: ['被引用的原消息不在这次导出里，只能看到引用摘要。'] });
         return;
       }
-      // 把目标之前的内容补齐——设硬上限：全库重建 DOM 会让页面无响应（崔巉 M1）
-      var MAX_JUMP_RENDER = 2000;
-      while (state.conversation.messages.length <= idx) {
-        if (state.conversation.messages.length >= state.conversation.total) break;
-        var page = await (await fetch('/api/messages?offset=' + state.conversation.messages.length + '&limit=' + PAGE_SIZE)).json();
-        if (!page || !page.messages || !page.messages.length) break;
-        state.conversation.messages.push.apply(state.conversation.messages, page.messages);
-      }
-      while (state.renderCursor <= idx && state.renderCursor < MAX_JUMP_RENDER) appendNext(PAGE_SIZE);
-      target = dom.stream.querySelector('[data-msg-id="' + cssEscape(id) + '"]');
-      if (!target && state.renderCursor < idx) {
-        showReport({
-          kind: 'warn',
-          lines: [
-            '这条消息在第 ' + (idx + 1) + ' 位，超出了快速跳转能渲染的范围（前 ' + MAX_JUMP_RENDER + ' 条）。',
-            '可以先看附近的搜索结果，或按日期筛选缩小范围后重试。'
-          ]
-        });
-        return;
-      }
+      await jumpToIndex(idx, id);
     }
 
-    if (!target) {
+    var target2 = dom.stream.querySelector('[data-msg-id="' + cssEscape(id) + '"]');
+    if (!target2) {
       showReport({ kind: 'warn', lines: ['被引用的原消息不在这次导出里，只能看到引用摘要。'] });
       return;
     }
-    target.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    target.classList.remove('is-flash');
-    void target.offsetWidth;
-    target.classList.add('is-flash');
+    target2.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    target2.classList.remove('is-flash');
+    void target2.offsetWidth;
+    target2.classList.add('is-flash');
+  }
+
+  /*
+   * 窗口化定位：把全局 index idx 拉进当前渲染窗口并滚动过去。
+   * 深页不再从头累积渲染（崔巉 M1 完整解）：窗口重置到目标附近，前后各留一点上下文。
+   */
+  async function jumpToIndex(idx, highlightId) {
+    var conv = state.conversation;
+    if (!conv || idx < 0) return null;
+
+    if (!isRemote(conv)) {
+      // 本地会话：数据全在内存，直接渲染到位
+      while (state.renderCursor <= idx) appendNext(PAGE_SIZE);
+      return dom.stream.querySelector('[data-msg-id="' + cssEscape(highlightId) + '"]');
+    }
+
+    var inWindow = idx >= state.viewOffset && idx < state.viewOffset + conv.messages.length;
+    if (!inWindow) {
+      var start = Math.max(0, idx - 15);
+      var res = await fetch('/api/messages?offset=' + start + '&limit=' + (PAGE_SIZE + 30));
+      var data = await res.json();
+      if (!data || !data.messages || !data.messages.length) {
+        showReport({ kind: 'warn', lines: ['定位失败：服务器没返回那个位置的消息。'] });
+        return null;
+      }
+      conv.messages = data.messages;
+      state.viewOffset = start;
+      state.exhausted = (start + conv.messages.length) >= conv.total;
+      resetRender();
+      ensureTopSentinel();
+      appendNext(conv.messages.length);
+      ensureSentinel();
+    }
+    var local = idx - state.viewOffset;
+    while (state.renderCursor <= local) appendNext(PAGE_SIZE);
+    // 定位目标：优先按 id；按天跳转（无 id）则取窗口内 idx 对应那条消息的 id
+    var wantId = highlightId || (conv.messages[local] ? conv.messages[local].id : null);
+    if (wantId) {
+      return dom.stream.querySelector('[data-msg-id="' + cssEscape(wantId) + '"]');
+    }
+    return null;
+  }
+
+  /* 按天回溯：选日期 → 落到那天第一条消息，往下滚就是那天的对话 */
+  async function jumpToDay(day) {
+    var conv = state.conversation;
+    if (!conv || !day) return;
+    if (!isRemote(conv)) {
+      // 本地会话：在内存里找该天第一条
+      var idx = -1;
+      for (var i = 0; i < conv.messages.length; i++) {
+        if (window.SearchCore.dayKeyOfMsg(conv.messages[i]) === day) { idx = i; break; }
+      }
+      if (idx < 0) { showReport({ kind: 'warn', lines: ['这一天没有消息。'] }); return; }
+      dom.searchView.hidden = true;
+      dom.stream.hidden = false;
+      resetRender();
+      appendNext(Math.min(idx + PAGE_SIZE, conv.messages.length));
+      window.scrollTo({ top: 0, behavior: 'auto' });
+      return;
+    }
+    var r;
+    try {
+      r = await (await fetch('/api/locate-day?day=' + encodeURIComponent(day))).json();
+    } catch (e) {
+      showReport({ kind: 'warn', lines: ['按天定位失败：' + (e && e.message)] });
+      return;
+    }
+    if (!r || !r.ok) { showReport({ kind: 'warn', lines: ['按天定位失败。'] }); return; }
+    if (r.notFound) {
+      var lines = ['这一天没有消息。'];
+      if (r.prevDay) lines.push('最近有消息的一天是 ' + r.prevDay + '，选它就能跳过去。');
+      showReport({ kind: 'warn', lines: lines });
+      return;
+    }
+    dom.searchView.hidden = true;
+    dom.stream.hidden = false;
+    dom.empty.hidden = true;
+    await jumpToIndex(r.index, null);
+    window.scrollTo({ top: 0, behavior: 'auto' });
+    showReport({ kind: 'info', lines: ['已跳到 ' + day + '，当天共 ' + r.count + ' 条消息。往下滚继续读，滚到顶点「加载更早」看前一天。'] });
   }
 
   function toggleExplain(msgId, btn) {
@@ -1458,6 +1576,7 @@
         total: st.session.total,
         messages: (page && page.messages) || []
       };
+      state.viewOffset = 0;
       state.openIds = Object.create(null);
       stopSpeak();
       state.speakError = '';
@@ -1520,6 +1639,7 @@
     dom.btnRefreshExports = document.getElementById('btnRefreshExports');
     dom.btnCloseExport = document.getElementById('btnCloseExport');
     dom.btnBackToChat = document.getElementById('btnBackToChat');
+    dom.dayJumpDate = document.getElementById('dayJumpDate');
     dom.btnSearch = document.getElementById('btnSearch');
     dom.searchView = document.getElementById('searchView');
     dom.searchQ = document.getElementById('searchQ');

@@ -1,4 +1,4 @@
-/*
+﻿/*
  * 浏览器冒烟测试：node tools/browser-check.js [--out <目录>]
  *
  * 自己拉一个 Edge 无头实例，通过 CDP 驱动，走一遍主流程：
@@ -342,7 +342,35 @@ class CDP {
     await cdp.eval('document.querySelectorAll(".msg-item")[3].querySelector(\'[data-action="toggle-explain"]\').click()');
   }
 
-  console.log('\n----- 结果：' + pass + ' 通过 / ' + fail + ' 失败 -----');
+  
+  /* S16  按天回溯：窗口化渲染 + 深处日期直跳 */
+  {
+    await cdp.eval('window.scrollTo(0, 0)');
+    await sleep(300);
+    await cdp.eval(`
+      const inp = document.getElementById('dayJumpDate');
+      inp.value = '2026-10-15';
+      inp.dispatchEvent(new Event('change'));
+    `);
+    await sleep(1800);
+    const domCount = await cdp.eval('document.querySelectorAll(".msg-item").length');
+    check('S16 按天跳转后 DOM 有限（窗口化）', domCount > 0 && domCount < 800, '实际 ' + domCount + ' 条气泡');
+    const hasDivider = await cdp.eval(`
+      [...document.querySelectorAll('.time-divider')].some(d => /10月15|10-15|2026-10-15/.test(d.textContent))
+    `);
+    check('S16 窗口内含目标日期分组', hasDivider);
+    const meta = await cdp.eval('document.getElementById("convMeta").textContent');
+    check('S16 计数显示窗口语义', /\d+ \/ \d+ 条已读/.test(meta), meta);
+    const earlierBtn = await cdp.eval('!!document.querySelector(".load-earlier") && !document.querySelector(".load-earlier").hidden');
+    check('S16 顶部「加载更早」按钮出现', earlierBtn);
+    await cdp.shot('16-day-jump');
+    await cdp.eval('document.querySelector(".load-earlier").click()');
+    await sleep(1200);
+    const domCount2 = await cdp.eval('document.querySelectorAll(".msg-item").length');
+    check('S16 加载更早后内容变多', domCount2 > domCount, domCount + ' → ' + domCount2);
+    await cdp.shot('17-load-earlier');
+  }
+console.log('\n----- 结果：' + pass + ' 通过 / ' + fail + ' 失败 -----');
   console.log('截图目录：' + outDir);
 
   ws.close();

@@ -118,9 +118,17 @@
       .map(function (s) { return { sender: s, count: map[s] }; });
   }
 
+  /** 批量算 dayKey（服务端 locate-day 用）：一次遍历，避免每条消息重复建 Date */
+  function dayKeysOf(messages) {
+    var out = new Array(messages.length);
+    for (var i = 0; i < messages.length; i++) out[i] = dayKeyOfMsg(messages[i]);
+    return out;
+  }
+
   return {
     msgType: msgType,
     dayKeyOfMsg: dayKeyOfMsg,
+    dayKeysOf: dayKeysOf,
     snippetOf: snippetOf,
     searchMessages: searchMessages,
     senderCounts: senderCounts

@@ -553,6 +553,36 @@ async function handleApi(req, res, pathname, query) {
     return true;
   }
 
+  // 按天定位：返回某天第一条消息的全局 index 与当天条数；无消息的天给出最近的有消息的日子
+  if (req.method === 'GET' && pathname === '/api/locate-day') {
+    if (!session) {
+      sendJson(res, 200, { ok: true, notFound: true });
+      return true;
+    }
+    const day = (query.get('day') || '').trim();
+    const all = session.conversation.messages;
+    const dayKeys = require('./public/search-core.js').dayKeysOf(all);
+    let first = -1;
+    let count = 0;
+    let prevDay = null;
+    for (let i = 0; i < all.length; i++) {
+      const k = dayKeys[i];
+      if (!k) continue;
+      if (k === day) {
+        if (first < 0) first = i;
+        count++;
+      } else if (k < day) {
+        prevDay = k;
+      }
+    }
+    if (first < 0) {
+      sendJson(res, 200, { ok: true, day, notFound: true, prevDay });
+      return true;
+    }
+    sendJson(res, 200, { ok: true, day, index: first, count });
+    return true;
+  }
+
   if (req.method === 'GET' && pathname === '/api/senders') {
     if (!session) {
       sendJson(res, 200, { ok: true, senders: [] });
