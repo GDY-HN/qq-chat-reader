@@ -28,6 +28,7 @@
     imports: [],
     renderCursor: 0,
     viewOffset: 0,   // 窗口起点：远程会话 messages[0] 对应的全局 index（按天跳转/深页定位的基础）
+    dayMode: null,   // { day, dayStart, dayTotal, prevDay, nextDay } —— 远程会话的按天浏览游标
     renderPrev: null,
     loadingMore: false,
     exhausted: false,
@@ -394,8 +395,16 @@
     var conv = state.conversation;
     var parts = [conv.title || '未命名会话'];
     if (isRemote(conv)) {
-      var seen = state.viewOffset + state.renderCursor;
-      parts.push(seen + ' / ' + conv.total + ' 条已读');
+      if (state.dayMode) {
+        // 天模式：显示当前天与当天进度，让人知道自己在读哪天
+        var ymd = state.dayMode.day; // YYYY-MM-DD
+        var label = parseInt(ymd.slice(5, 7), 10) + '月' + parseInt(ymd.slice(8, 10), 10) + '日';
+        var inDay = Math.min(state.dayMode.dayTotal, Math.max(0, state.viewOffset + state.renderCursor - state.dayMode.dayStart));
+        parts.push(label + ' · 当天 ' + inDay + ' / ' + state.dayMode.dayTotal);
+      } else {
+        var seen = state.viewOffset + state.renderCursor;
+        parts.push(seen + ' / ' + conv.total + ' 条已读');
+      }
     } else {
       parts.push(conv.messages.length + ' 条消息');
     }
@@ -762,59 +771,150 @@
 
     // 还有已加载但没渲染的
     if (state.renderCursor < conv.messages.length) { appendNext(PAGE_SIZE); return; }
-    var windowEnd = state.viewOffset + conv.messages.length;
-    if (!isRemote(conv) || windowEnd >= conv.total) {
-      if (!state.exhausted) {
+
+    if (isRemote(conv)) {
+      if (state.dayMode) {
+        // 天模式：读完当天 → 自动接下一天；流永不结束，直到没有下一天
+        var windowEnd = state.viewOffset + conv.messages.length;
+        var dayEnd = state.dayMode.dayStart + state.dayMode.dayTotal;
+        if (windowEnd < dayEnd) {
+          // 当天还有：取中段（上限卡在当天末尾）
+          state.loadingMore = true;
+          try {
+            var limit = Math.min(PAGE_SIZE, dayEnd - windowEnd);
+            var res = await fetch('/api/messages?offset=' + windowEnd + '&limit=' + limit);
+            var data = await res.json();
+            if (data && data.messages && data.messages.length) {
+              conv.messages.push.apply(conv.messages, data.messages);
+              appendNext(PAGE_SIZE);
+            } else {
+              state.exhausted = true;
+            }
+          } catch (e) {
+            console.warn('续载失败：', e && e.message);
+            state.exhausted = true;
+          } finally {
+            state.loadingMore = false;
+          }
+          return;
+        }
+        if (state.dayMode.nextDay) {
+          await enterDay(state.dayMode.nextDay, { appendOnly: true });
+          return;
+        }
+        // 真到头了
+        if (!state.exhausted) {
+          state.exhausted = true;
+          dom.sentinel && dom.sentinel.classList.add('is-end');
+        }
+        return;
+      }
+      // 非天模式（理论不再发生，保留旧路径兑底）
+      if (windowEnd >= conv.total) {
+        if (!state.exhausted) {
+          state.exhausted = true;
+          dom.sentinel && dom.sentinel.classList.add('is-end');
+        }
+        return;
+      }
+      state.loadingMore = true;
+      try {
+        var res2 = await fetch('/api/messages?offset=' + windowEnd + '&limit=' + PAGE_SIZE);
+        var data2 = await res2.json();
+        if (data2 && data2.messages && data2.messages.length) {
+          conv.messages.push.apply(conv.messages, data2.messages);
+          appendNext(PAGE_SIZE);
+        } else {
+          state.exhausted = true;
+        }
+      } catch (e) {
+        console.warn('续载失败：', e && e.message);
         state.exhausted = true;
-        dom.sentinel && dom.sentinel.classList.add('is-end');
+      } finally {
+        state.loadingMore = false;
       }
       return;
     }
 
+    if (!state.exhausted) {
+      state.exhausted = true;
+      dom.sentinel && dom.sentinel.classList.add('is-end');
+    }
+  }
+
+  /* 向上加载：天模式下滚到顶点，直接跳进前一天开头（从那天从头读） */
+  async function loadEarlier() {
+    var conv = state.conversation;
+    if (!conv || !isRemote(conv) || state.loadingMore || !state.dayMode) return;
+    var prev = state.dayMode.prevDay;
+    if (!prev) {
+      // 已经是第一天，彻底到头
+      if (dom.topSentinel) dom.topSentinel.hidden = true;
+      return;
+    }
     state.loadingMore = true;
     try {
-      var res = await fetch('/api/messages?offset=' + windowEnd + '&limit=' + PAGE_SIZE);
-      var data = await res.json();
-      if (data && data.messages && data.messages.length) {
-        conv.messages.push.apply(conv.messages, data.messages);
-        appendNext(PAGE_SIZE);
-      } else {
-        state.exhausted = true;
-      }
-    } catch (e) {
-      console.warn('续载失败：', e && e.message);
-      state.exhausted = true;
+      await enterDay(prev);
     } finally {
       state.loadingMore = false;
     }
   }
 
-  /* 向上加载更早：窗口向前扩一页，重渲染后回到原第一条（按天回溯用） */
-  async function loadEarlier() {
+  function syncDayInput(day) {
+    if (dom.dayJumpDate && day) dom.dayJumpDate.value = day;
+  }
+
+  /*
+   * 进入某一天：点日期框 / 读完自动续下一天 / 深页定位都走这里。
+   * opts.appendOnly = 把这一天开头追加到现有流尾部（读完当天自动接下一天）
+   * opts.offset    = 从当天第几条开始拉（搜索/引用定位用），拉 PAGE_SIZE+30 留上下文
+   */
+  async function enterDay(day, opts) {
     var conv = state.conversation;
-    if (!conv || !isRemote(conv) || state.loadingMore || state.viewOffset <= 0) return;
-    state.loadingMore = true;
+    if (!conv || !isRemote(conv) || !day) return;
+    var appendOnly = opts && opts.appendOnly;
+    var inDayOffset = opts && opts.offset ? Math.max(0, opts.offset) : 0;
     try {
-      var firstId = conv.messages.length ? conv.messages[0].id : null;
-      var start = Math.max(0, state.viewOffset - PAGE_SIZE);
-      var res = await fetch('/api/messages?offset=' + start + '&limit=' + (state.viewOffset - start));
-      var data = await res.json();
-      if (data && data.messages && data.messages.length) {
-        conv.messages = data.messages.concat(conv.messages);
-        state.viewOffset = start;
+      var qs = '/api/day-messages?day=' + encodeURIComponent(day)
+        + '&offset=' + inDayOffset
+        + '&limit=' + (inDayOffset ? (PAGE_SIZE + 30) : PAGE_SIZE);
+      var r = await (await fetch(qs)).json();
+      if (!r || !r.ok) { showReport({ kind: 'warn', lines: ['按天定位失败。'] }); return; }
+      if (r.notFound) {
+        var lines = ['这一天没有消息。'];
+        if (r.prevDay) lines.push('最近有消息的一天是 ' + r.prevDay + '，选它就能跳过去。');
+        showReport({ kind: 'warn', lines: lines });
+        return;
+      }
+      var loc = await (await fetch('/api/locate-day?day=' + encodeURIComponent(day))).json();
+      var dayStart = loc && loc.ok && !loc.notFound ? loc.index : 0;
+      state.dayMode = {
+        day: day,
+        dayStart: dayStart,
+        dayTotal: r.total,
+        prevDay: r.prevDay,
+        nextDay: r.nextDay
+      };
+      state.exhausted = false;
+      dom.searchView.hidden = true;
+      dom.stream.hidden = false;
+      dom.empty.hidden = true;
+      dom.report.hidden = true;
+      if (appendOnly) {
+        conv.messages.push.apply(conv.messages, r.messages);
+        appendNext(PAGE_SIZE);
+      } else {
+        conv.messages = r.messages;
+        state.viewOffset = dayStart + inDayOffset;
+        window.scrollTo({ top: 0, behavior: 'auto' });
         resetRender();
         ensureTopSentinel();
         appendNext(conv.messages.length);
         ensureSentinel();
-        if (firstId) {
-          var back = dom.stream.querySelector('[data-msg-id="' + cssEscape(firstId) + '"]');
-          if (back) back.scrollIntoView({ block: 'start' });
-        }
+        syncDayInput(day);
       }
     } catch (e) {
-      console.warn('向前载入失败：', e && e.message);
-    } finally {
-      state.loadingMore = false;
+      showReport({ kind: 'warn', lines: ['按天载入失败：' + (e && e.message)] });
     }
   }
 
@@ -832,7 +932,7 @@
     };
   }
 
-  function openSearch() {
+  function openSearch(opts) {
     var hasAny = state.conversation && (state.conversation.total > 0 || state.conversation.messages.length > 0);
     if (!hasAny) {
       showReport({ kind: 'warn', lines: ['先导入聊天或载入示例，才有东西可搜。'] });
@@ -855,7 +955,9 @@
       renderSearchResults();
       dom.searchResults.scrollTop = state.search.scrollTop;
     }
-    setTimeout(function () { dom.searchQ.focus(); }, 30);
+    if (!(opts && opts.keepFocus)) {
+      setTimeout(function () { dom.searchQ.focus(); }, 30);
+    }
   }
 
   function closeSearch() {
@@ -863,6 +965,8 @@
     state.search.scrollTop = dom.searchResults.scrollTop;
     dom.searchView.hidden = true;
     dom.btnBackToSearch.hidden = true;
+    if (dom.searchInline && dom.searchInline.value.trim()) dom.searchInline.value = '';
+    if (dom.searchQ) dom.searchQ.value = '';
     if (state.conversation) {
       dom.stream.hidden = false;
       dom.empty.hidden = true;
@@ -1072,6 +1176,7 @@
       messages: parsed.messages
     };
     state.viewOffset = 0;
+    state.dayMode = null;
     state.openIds = Object.create(null);
     stopSpeak();
     state.speakError = '';
@@ -1111,16 +1216,23 @@
         return false;
       }
 
-      // 拉第一页
-      var page = await (await fetch('/api/messages?offset=0&limit=' + PAGE_SIZE)).json();
+      // 第一页直接走天模式（从第一天开头读起）
+      var page = await (await fetch('/api/day-messages?idx=0&limit=' + PAGE_SIZE)).json();
       state.conversation = {
         id: data.conversation.id,
         title: data.conversation.title,
         source: data.conversation.source,
         total: data.conversation.total,
-        messages: page.messages || []
+        messages: (page && page.messages) || []
       };
-      state.viewOffset = 0;
+      state.viewOffset = page && page.dayStart != null ? page.dayStart : 0;
+      state.dayMode = page && page.day ? {
+        day: page.day,
+        dayStart: page.dayStart != null ? page.dayStart : 0,
+        dayTotal: page.total,
+        prevDay: page.prevDay,
+        nextDay: page.nextDay
+      } : null;
       state.openIds = Object.create(null);
       stopSpeak();
       state.speakError = '';
@@ -1202,6 +1314,7 @@
       messages: s.messages.slice()
     };
     state.viewOffset = 0;
+    state.dayMode = null;
     dom.report.hidden = true;
     ensureSentinel();
     fullRender();
@@ -1245,7 +1358,42 @@
     if (dom.btnRunSearch) dom.btnRunSearch.addEventListener('click', function () { runSearch(true); });
     if (dom.btnClearSearch) dom.btnClearSearch.addEventListener('click', clearSearchFilters);
     if (dom.btnBackToSearch) dom.btnBackToSearch.addEventListener('click', backToSearch);
+    if (dom.searchInline) {
+      var inlineTimer = null;
+      dom.searchInline.addEventListener('input', function () {
+        var v = dom.searchInline.value;
+        if (dom.searchQ) dom.searchQ.value = v;
+        if (inlineTimer) clearTimeout(inlineTimer);
+        inlineTimer = setTimeout(function () {
+          inlineTimer = null;
+          if (v.trim()) {
+            openSearch({ keepFocus: true });
+            runSearch(true);
+          } else {
+            closeSearch();
+          }
+        }, 350);
+      });
+      dom.searchInline.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          if (inlineTimer) { clearTimeout(inlineTimer); inlineTimer = null; }
+          if (dom.searchInline.value.trim()) {
+            if (dom.searchQ) dom.searchQ.value = dom.searchInline.value;
+            openSearch({ keepFocus: true });
+            runSearch(true);
+          }
+        } else if (e.key === 'Escape') {
+          dom.searchInline.value = '';
+          if (dom.searchQ) dom.searchQ.value = '';
+          closeSearch();
+        }
+      });
+    }
     if (dom.searchQ) {
+      dom.searchQ.addEventListener('input', function () {
+        if (dom.searchInline) dom.searchInline.value = dom.searchQ.value;
+      });
       dom.searchQ.addEventListener('keydown', function (e) {
         if (e.key === 'Enter') { e.preventDefault(); runSearch(true); }
       });
@@ -1444,8 +1592,8 @@
   }
 
   /*
-   * 窗口化定位：把全局 index idx 拉进当前渲染窗口并滚动过去。
-   * 深页不再从头累积渲染（崔巉 M1 完整解）：窗口重置到目标附近，前后各留一点上下文。
+   * 深页定位：统一走「进目标所在那天 + 定位到当天内偏移 + 高亮」。
+   * 一次 day-messages?idx= 请求同时拿到天元数据与上下文窗口，不再需要独立窗口摆位。
    */
   async function jumpToIndex(idx, highlightId) {
     var conv = state.conversation;
@@ -1459,24 +1607,33 @@
 
     var inWindow = idx >= state.viewOffset && idx < state.viewOffset + conv.messages.length;
     if (!inWindow) {
-      var start = Math.max(0, idx - 15);
-      var res = await fetch('/api/messages?offset=' + start + '&limit=' + (PAGE_SIZE + 30));
-      var data = await res.json();
-      if (!data || !data.messages || !data.messages.length) {
+      var r = await (await fetch('/api/day-messages?idx=' + idx + '&limit=' + (PAGE_SIZE + 30))).json();
+      if (!r || !r.ok || r.notFound || !r.messages || !r.messages.length) {
         showReport({ kind: 'warn', lines: ['定位失败：服务器没返回那个位置的消息。'] });
         return null;
       }
-      conv.messages = data.messages;
-      state.viewOffset = start;
-      state.exhausted = (start + conv.messages.length) >= conv.total;
+      conv.messages = r.messages;
+      state.viewOffset = r.dayStart + r.offset;
+      state.dayMode = {
+        day: r.day,
+        dayStart: r.dayStart,
+        dayTotal: r.total,
+        prevDay: r.prevDay,
+        nextDay: r.nextDay
+      };
+      state.exhausted = false;
+      dom.searchView.hidden = true;
+      dom.stream.hidden = false;
+      dom.empty.hidden = true;
+      dom.report.hidden = true;
       resetRender();
       ensureTopSentinel();
       appendNext(conv.messages.length);
       ensureSentinel();
+      syncDayInput(r.day);
     }
     var local = idx - state.viewOffset;
     while (state.renderCursor <= local) appendNext(PAGE_SIZE);
-    // 定位目标：优先按 id；按天跳转（无 id）则取窗口内 idx 对应那条消息的 id
     var wantId = highlightId || (conv.messages[local] ? conv.messages[local].id : null);
     if (wantId) {
       return dom.stream.querySelector('[data-msg-id="' + cssEscape(wantId) + '"]');
@@ -1484,7 +1641,7 @@
     return null;
   }
 
-  /* 按天回溯：选日期 → 落到那天第一条消息，往下滚就是那天的对话 */
+  /* 按天回溯：选日期 → 进入那天，从那天第一条读起 */
   async function jumpToDay(day) {
     var conv = state.conversation;
     if (!conv || !day) return;
@@ -1502,26 +1659,8 @@
       window.scrollTo({ top: 0, behavior: 'auto' });
       return;
     }
-    var r;
-    try {
-      r = await (await fetch('/api/locate-day?day=' + encodeURIComponent(day))).json();
-    } catch (e) {
-      showReport({ kind: 'warn', lines: ['按天定位失败：' + (e && e.message)] });
-      return;
-    }
-    if (!r || !r.ok) { showReport({ kind: 'warn', lines: ['按天定位失败。'] }); return; }
-    if (r.notFound) {
-      var lines = ['这一天没有消息。'];
-      if (r.prevDay) lines.push('最近有消息的一天是 ' + r.prevDay + '，选它就能跳过去。');
-      showReport({ kind: 'warn', lines: lines });
-      return;
-    }
-    dom.searchView.hidden = true;
-    dom.stream.hidden = false;
-    dom.empty.hidden = true;
-    await jumpToIndex(r.index, null);
-    window.scrollTo({ top: 0, behavior: 'auto' });
-    showReport({ kind: 'info', lines: ['已跳到 ' + day + '，当天共 ' + r.count + ' 条消息。往下滚继续读，滚到顶点「加载更早」看前一天。'] });
+    await enterDay(day);
+    showReport({ kind: 'info', lines: ['已到 ' + day + '。往下滚继续读，翻完这天自动接下一天；滚到顶点回看前一天。'] });
   }
 
   function toggleExplain(msgId, btn) {
@@ -1568,7 +1707,7 @@
     if (state.conversation && state.conversation.id === st.session.id) return true;
 
     try {
-      var page = await (await fetch('/api/messages?offset=0&limit=' + PAGE_SIZE)).json();
+      var page = await (await fetch('/api/day-messages?idx=0&limit=' + PAGE_SIZE)).json();
       state.conversation = {
         id: st.session.id,
         title: st.session.title,
@@ -1576,7 +1715,14 @@
         total: st.session.total,
         messages: (page && page.messages) || []
       };
-      state.viewOffset = 0;
+      state.viewOffset = page && page.dayStart != null ? page.dayStart : 0;
+      state.dayMode = page && page.day ? {
+        day: page.day,
+        dayStart: page.dayStart != null ? page.dayStart : 0,
+        dayTotal: page.total,
+        prevDay: page.prevDay,
+        nextDay: page.nextDay
+      } : null;
       state.openIds = Object.create(null);
       stopSpeak();
       state.speakError = '';
@@ -1640,6 +1786,7 @@
     dom.btnCloseExport = document.getElementById('btnCloseExport');
     dom.btnBackToChat = document.getElementById('btnBackToChat');
     dom.dayJumpDate = document.getElementById('dayJumpDate');
+    dom.searchInline = document.getElementById('searchInline');
     dom.btnSearch = document.getElementById('btnSearch');
     dom.searchView = document.getElementById('searchView');
     dom.searchQ = document.getElementById('searchQ');
@@ -1676,7 +1823,9 @@
         total: state.conversation ? state.conversation.total : 0,
         source: state.conversation ? state.conversation.source : null,
         loading: state.loadingMore,
-        exhausted: state.exhausted
+        exhausted: state.exhausted,
+        viewOffset: state.viewOffset,
+        dayMode: state.dayMode
       };
     }
   };

@@ -288,7 +288,7 @@ class CDP {
 
     const total = await cdp.eval('document.querySelectorAll(".msg-item").length');
     const meta = await cdp.eval('document.getElementById("convMeta").textContent');
-    check('S9 会话切到真实导出', /75917|\d{4,5} \/ \d{4,6} 条已载入/.test(meta), meta);
+    check('S9 会话切到真实导出', /75917|\d{1,2}月\d{1,2}日 · 当天 \d+ \/ \d+/.test(meta), meta);
     check('S9 首屏渲染了消息', total > 100, '实际 ' + total);
     check('S9 有真实头像加载', (await cdp.eval('document.querySelectorAll(".group-avatar img").length')) > 5, '实际 ' + (await cdp.eval('document.querySelectorAll(".group-avatar img").length')));
     check('S9 有引用块', (await cdp.eval('document.querySelectorAll(".quote").length')) > 0);
@@ -360,15 +360,32 @@ class CDP {
     `);
     check('S16 窗口内含目标日期分组', hasDivider);
     const meta = await cdp.eval('document.getElementById("convMeta").textContent');
-    check('S16 计数显示窗口语义', /\d+ \/ \d+ 条已读/.test(meta), meta);
+    check('S16 计数显示当天语义', /当天 \d+ \/ \d+/.test(meta), meta);
     const earlierBtn = await cdp.eval('!!document.querySelector(".load-earlier") && !document.querySelector(".load-earlier").hidden');
     check('S16 顶部「加载更早」按钮出现', earlierBtn);
     await cdp.shot('16-day-jump');
+    // 点加载更早：跳进前一天开头
     await cdp.eval('document.querySelector(".load-earlier").click()');
-    await sleep(1200);
+    await sleep(1500);
+    const meta2 = await cdp.eval('document.getElementById("convMeta").textContent');
     const domCount2 = await cdp.eval('document.querySelectorAll(".msg-item").length');
-    check('S16 加载更早后内容变多', domCount2 > domCount, domCount + ' → ' + domCount2);
+    check('S16 加载更早跳到前一天', domCount2 > 0 && /10月14日/.test(meta2), meta2 + ' · ' + domCount2 + ' 条');
     await cdp.shot('17-load-earlier');
+    // S16b 读完当天自动接下一天：跳到 10月5日（727 条，需 3 页拉完），滚动到底直至出现 10月6日 分组
+    await cdp.eval(`
+      const i2 = document.getElementById('dayJumpDate');
+      i2.value = '2026-10-05';
+      i2.dispatchEvent(new Event('change'));
+    `);
+    await sleep(1800);
+    let found6 = false;
+    for (let round = 0; round < 8 && !found6; round++) {
+      await cdp.eval('window.scrollTo(0, document.body.scrollHeight)');
+      await sleep(1300);
+      found6 = await cdp.eval(`[...document.querySelectorAll('.time-divider')].some(d => d.textContent.includes('10月6日'))`);
+    }
+    check('S16b 翻完当天自动接下一天（10月6日分组出现）', found6);
+    await cdp.shot('18-next-day-auto');
   }
 console.log('\n----- 结果：' + pass + ' 通过 / ' + fail + ' 失败 -----');
   console.log('截图目录：' + outDir);

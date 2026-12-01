@@ -123,6 +123,32 @@ async function main() {
     check('三条件组合不报错', s5.ok);
   }
 
+  console.log('\n=== 端到端：/api/day-messages（按天浏览流） ===');
+  {
+    const d0 = await get('/api/day-messages?idx=0&limit=50');
+    check('idx=0 反查所属天', d0.ok && d0.day && d0.dayStart === 0);
+    check('idx 模式返回天元数据', d0.total > 0 && typeof d0.prevDay === 'object' || typeof d0.prevDay === 'string' || d0.prevDay === null);
+    const d1 = await get('/api/day-messages?day=' + d0.day + '&offset=0&limit=50');
+    check('按 day 取当天第一页', d1.ok && (d1.messages || []).length === 50);
+    check('当天总数一致', d1.total === d0.total);
+    check('首页带出下一天指针', d1.nextDay && d1.nextDay !== d0.day, 'nextDay=' + d1.nextDay);
+    // 拉到当天末尾：nextDay 应给出下一天
+    const tail = await get('/api/day-messages?day=' + d0.day + '&offset=' + (d0.total - 30) + '&limit=300');
+    check('尾段 nextDay 与首页一致', tail.nextDay && tail.nextDay === d1.nextDay);
+    // 下一天也能取
+    const d2 = await get('/api/day-messages?day=' + tail.nextDay + '&offset=0&limit=50');
+    check('下一天可取且 prev 指回', d2.ok && d2.prevDay === d0.day, 'prevDay=' + d2.prevDay);
+    // 不存在的天给 prevDay 提示（未来日期之前一定有消息天）
+    const nf = await get('/api/day-messages?day=2030-01-01&limit=10');
+    check('不存在的天 notFound + prevDay', nf.ok && nf.notFound && !!nf.prevDay);
+    const nf2 = await get('/api/day-messages?day=1999-01-01&limit=10');
+    check('早于所有消息的天 prevDay 为空', nf2.ok && nf2.notFound && nf2.prevDay === null);
+    // idx 模式深页定位：取全库中段某条
+    const d3 = await get('/api/day-messages?idx=31735&limit=330');
+    check('idx 深页定位返回上下文窗口', d3.ok && (d3.messages || []).length > 0 && d3.messages.length <= 330);
+    check('idx 落在返回窗口内', d3.dayStart + d3.offset <= 31735 && 31735 < d3.dayStart + d3.offset + d3.messages.length);
+  }
+
   server.kill();
   console.log('\n结果：' + pass + ' 通过，' + fail + ' 失败');
   process.exit(fail ? 1 : 0);

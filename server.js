@@ -59,6 +59,30 @@ const SESSION_VERSION = 1;
 
 let session = null; // { conversation, report, indexById, importedAt, path }
 
+/** 天索引：{ map: { day -> {start,count,prev,next} }, list: [day...] }，惰性构建一次 */
+function buildDayIndex() {
+  if (session.dayIndex) return session.dayIndex;
+  const SearchCore = require('./public/search-core.js');
+  const all = session.conversation.messages;
+  const keys = SearchCore.dayKeysOf(all);
+  const list = []; // 有序天列表
+  const map = Object.create(null);
+  for (let i = 0; i < all.length; i++) {
+    const k = keys[i];
+    if (!k) continue;
+    if (map[k]) { map[k].count++; continue; }
+    map[k] = { day: k, start: i, count: 1 };
+    list.push(k);
+  }
+  // 邻接天指针：连续没有消息的日子自动跳过
+  for (let i = 0; i < list.length; i++) {
+    if (i > 0) map[list[i]].prev = list[i - 1];
+    if (i < list.length - 1) map[list[i]].next = list[i + 1];
+  }
+  session.dayIndex = { list, map };
+  return session.dayIndex;
+}
+
 /** 把当前会话写到 data/session.json，下次启动直接读回来 */
 function persistSession() {
   if (!session) return;
@@ -554,7 +578,16 @@ async function handleApi(req, res, pathname, query) {
     }
     const id = query.get('id') || '';
     const index = session.indexById[id];
-    sendJson(res, 200, { ok: true, index: index == null ? -1 : index });
+    // 顺便给出所属日期：深页定位统一走「进目标那天 + 高亮」
+    let day = null;
+    if (index != null && index >= 0) {
+      const di = buildDayIndex();
+      for (const k of di.list) {
+        const d = di.map[k];
+        if (index >= d.start && index < d.start + d.count) { day = k; break; }
+      }
+    }
+    sendJson(res, 200, { ok: true, index: index == null ? -1 : index, day });
     return true;
   }
 
@@ -565,26 +598,70 @@ async function handleApi(req, res, pathname, query) {
       return true;
     }
     const day = (query.get('day') || '').trim();
-    const all = session.conversation.messages;
-    const dayKeys = require('./public/search-core.js').dayKeysOf(all);
-    let first = -1;
-    let count = 0;
-    let prevDay = null;
-    for (let i = 0; i < all.length; i++) {
-      const k = dayKeys[i];
-      if (!k) continue;
-      if (k === day) {
-        if (first < 0) first = i;
-        count++;
-      } else if (k < day) {
-        prevDay = k;
-      }
-    }
-    if (first < 0) {
+    const di = buildDayIndex();
+    const hit = di.map[day];
+    if (!hit) {
+      // 找 day 之前最近的天
+      let prevDay = null;
+      for (const k of di.list) { if (k < day) prevDay = k; else break; }
       sendJson(res, 200, { ok: true, day, notFound: true, prevDay });
       return true;
     }
-    sendJson(res, 200, { ok: true, day, index: first, count });
+    sendJson(res, 200, { ok: true, day, index: hit.start, count: hit.count });
+    return true;
+  }
+
+  // 按天取消息：day（日期）或 idx（全局下标，自动反查所属天）二选一；只拉当天的一段
+  if (req.method === 'GET' && pathname === '/api/day-messages') {
+    if (!session) {
+      sendJson(res, 200, { ok: true, empty: true });
+      return true;
+    }
+    const limit = Math.min(500, Math.max(1, parseInt(query.get('limit') || '300', 10) || 300));
+    const di = buildDayIndex();
+    let day = (query.get('day') || '').trim();
+    let extraOffset = 0;
+    let backCtx = 0; // idx 模式向前多拿的上下文条数
+    if (!day) {
+      const idx = parseInt(query.get('idx') || '-1', 10);
+      if (!(idx >= 0)) {
+        sendJson(res, 200, { ok: false, error: '需要 day 或 idx 参数' });
+        return true;
+      }
+      let found = null;
+      for (const k of di.list) {
+        const d = di.map[k];
+        if (idx >= d.start && idx < d.start + d.count) { found = d; break; }
+      }
+      if (!found) {
+        sendJson(res, 200, { ok: true, notFound: true });
+        return true;
+      }
+      day = found.day;
+      backCtx = Math.min(15, idx - found.start);
+      extraOffset = Math.max(0, idx - found.start - backCtx);
+    }
+    const offset = Math.max(0, parseInt(query.get('offset') || String(extraOffset), 10) || 0);
+    const hit = di.map[day];
+    if (!hit) {
+      let prevDay = null;
+      for (const k of di.list) { if (k < day) prevDay = k; else break; }
+      sendJson(res, 200, { ok: true, day, notFound: true, prevDay });
+      return true;
+    }
+    const all = session.conversation.messages;
+    const slice = all.slice(hit.start + offset, hit.start + offset + limit);
+    // 相邻天与分页位置无关，无条件给出：翻到哪一段都能知道下一天是谁
+    sendJson(res, 200, {
+      ok: true,
+      day,
+      dayStart: hit.start,
+      offset,
+      total: hit.count,
+      messages: slice,
+      nextDay: hit.next || null,
+      prevDay: hit.prev || null
+    });
     return true;
   }
 

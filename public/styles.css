@@ -993,6 +993,24 @@ body[data-skin="qq"] .topbar { background: var(--surface); }
   background: color-mix(in srgb, var(--text) 6%, transparent);
 }
 
+ .search-inline {
+  height: 30px;
+  width: 160px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  outline: none;
+}
+
+.search-inline:focus {
+  border-color: color-mix(in srgb, var(--accent, #4a7dbd) 55%, var(--border));
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+}
+
 .day-jump {
   height: 30px;
   padding: 0 8px;

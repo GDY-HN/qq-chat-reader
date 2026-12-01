@@ -119,9 +119,9 @@ class CDP {
   await cdp.eval('document.getElementById("btnSample").click()');
   await sleep(250);
 
-  // 打开搜索视图
-  await cdp.eval('document.getElementById("btnSearch").click()');
-  await sleep(200);
+  // 打开搜索视图：顶栏内联输入框输入 → 防抖自动打开+搜索
+  await cdp.eval('const si=document.getElementById("searchInline"); si.value="做好"; si.dispatchEvent(new Event("input"))');
+  await sleep(750);
   check('搜索视图打开', (await cdp.eval('!document.getElementById("searchView").hidden')));
   check('聊天流被覆盖', (await cdp.eval('document.getElementById("stream").hidden')));
 
@@ -159,8 +159,10 @@ class CDP {
   check('ESC 关闭搜索视图', (await cdp.eval('document.getElementById("searchView").hidden && !document.getElementById("stream").hidden')));
 
   // 无结果空态
-  await cdp.eval('document.getElementById("btnSearch").click()');
-  await sleep(150);
+  await cdp.eval('const si2=document.getElementById("searchInline"); si2.value=""; si2.dispatchEvent(new Event("input"))');
+  await sleep(750);
+  await cdp.eval('const si3=document.getElementById("searchInline"); si3.value="做好"; si3.dispatchEvent(new Event("input"))');
+  await sleep(750);
   // 诊断：从 localStorage 拿真实会话数据，手动跑一次同样的搜索
   const diag = await cdp.eval(`(() => {
     const raw = localStorage.getItem('qq-chat-reader:state:v1');
