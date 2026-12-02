@@ -375,6 +375,23 @@ class CDP {
       const list = document.getElementById('hotspotList');
       return !!list && (list.children.length > 0);
     })()`));
+    // 回归：列表必须是独立滚动容器，且窗口不能被压缩裁切
+    check('S12 列表是独立滚动容器', await cdp.eval(`(() => {
+      const l = document.getElementById('hotspotList');
+      const c = getComputedStyle(l);
+      return c.overflowY === 'auto' && c.display === 'flex' && c.flexDirection === 'column';
+    })()`));
+    check('S12 窗口未被压缩裁切', await cdp.eval(`(() => {
+      const w = document.querySelector('.hotspot-window');
+      if (!w) return true;
+      return w.getBoundingClientRect().height >= 100 && w.scrollHeight <= w.clientHeight + 2;
+    })()`));
+    check('S12 列表子项不参与 flex 压缩', await cdp.eval(`(() => {
+      const l = document.getElementById('hotspotList');
+      const kids = [...l.children];
+      if (!kids.length) return true;
+      return kids.every(k => getComputedStyle(k).flexShrink === '0');
+    })()`));
     console.log('       热点窗口/跳过行数：' + hsCount);
     await cdp.shot('13-hotspots');
     await cdp.eval('document.getElementById("btnCloseHotspots").click()');

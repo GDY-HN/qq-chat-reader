@@ -539,14 +539,17 @@ async function handleApi(req, res, pathname, query) {
     };
     persistSession();
 
-    // 新会话：热点游标归零，重新调度
+    // 新会话：热点记录与游标一起归零，重新调度。
+    // 只清游标会留下旧会话的记录，锚点 anchorIdx 指向旧消息，点「跳到讨论」会跳错位置。
     hotspotState = loadHotspotState();
     hotspotState.cursorIdx = 0;
     hotspotState.finished = false;
     hotspotState.windowsDone = 0;
     hotspotState.skippedWindows = 0;
     hotspotState.lastError = '';
+    hotspotState.lastRunAt = null;
     saveHotspotState();
+    saveHotspots([]);
     scheduleNextHotspotRun();
 
     const elapsed = Date.now() - started;
@@ -843,10 +846,16 @@ async function handleApi(req, res, pathname, query) {
   /* ---------------- 热点挖掘 ---------------- */
 
   if (req.method === 'GET' && pathname === '/api/hotspots') {
+    // 记录按生成时间倒序（unshift），当前会话刚挖的记录在最前，
+    // 数量正好等于 windowsDone（每段一条，含跳过的段）。
+    // 只切出这一段：导入新会话前留下的旧记录仍保存在磁盘，但不返回给前端，
+    // 否则旧会话的 anchorIdx 会指到当前消息序列里的错误位置。
+    const all = loadHotspots();
+    const count = Math.max(0, Math.min(all.length, hotspotState.windowsDone || 0));
     sendJson(res, 200, {
       ok: true,
       state: hotspotState,
-      records: loadHotspots()
+      records: all.slice(0, count)
     });
     return true;
   }
