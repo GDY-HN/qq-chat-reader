@@ -539,6 +539,16 @@ async function handleApi(req, res, pathname, query) {
     };
     persistSession();
 
+    // 新会话：热点游标归零，重新调度
+    hotspotState = loadHotspotState();
+    hotspotState.cursorIdx = 0;
+    hotspotState.finished = false;
+    hotspotState.windowsDone = 0;
+    hotspotState.skippedWindows = 0;
+    hotspotState.lastError = '';
+    saveHotspotState();
+    scheduleNextHotspotRun();
+
     const elapsed = Date.now() - started;
     sendJson(res, 200, {
       ok: true,
@@ -709,22 +719,6 @@ async function handleApi(req, res, pathname, query) {
 
   /* ---------------- 讲讲这句：真模型解释 ---------------- */
 
-  const EXPLAIN_CONFIG_FILE = path.join(DATA, 'explain-config.json');
-  const EXPLAIN_DEFAULTS = {
-    baseUrl: 'http://127.0.0.1:3425/v1',
-    model: 'auto/glm-5.3-flash',
-    apiKey: ''
-  };
-
-  function loadExplainConfig() {
-    try {
-      const raw = JSON.parse(fs.readFileSync(EXPLAIN_CONFIG_FILE, 'utf8'));
-      return Object.assign({}, EXPLAIN_DEFAULTS, raw);
-    } catch {
-      return Object.assign({}, EXPLAIN_DEFAULTS);
-    }
-  }
-
   // 设置回显（脱敏）与保存
   if (req.method === 'GET' && pathname === '/api/explain-config') {
     const cfg = loadExplainConfig();
@@ -846,7 +840,305 @@ async function handleApi(req, res, pathname, query) {
     return true;
   }
 
+  /* ---------------- 热点挖掘 ---------------- */
+
+  if (req.method === 'GET' && pathname === '/api/hotspots') {
+    sendJson(res, 200, {
+      ok: true,
+      state: hotspotState,
+      records: loadHotspots()
+    });
+    return true;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/hotspots/run') {
+    if (hotspotState.running) {
+      sendJson(res, 200, { ok: false, error: '正在挖掘中，等这一轮结束。' });
+      return true;
+    }
+    triggerHotspotCycle();
+    sendJson(res, 200, { ok: true, accepted: true });
+    return true;
+  }
+
   return false;
+}
+
+/* ---------------- 热点挖掘：每 4 小时游标推进 ---------------- */
+
+const HOTSPOT_STATE_FILE = path.join(DATA, 'hotspot-state.json');
+const EXPLAIN_CONFIG_FILE = path.join(DATA, 'explain-config.json');
+const EXPLAIN_DEFAULTS = {
+  baseUrl: 'http://127.0.0.1:3425/v1',
+  model: 'auto/glm-5.3-flash',
+  apiKey: ''
+};
+
+function loadExplainConfig() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(EXPLAIN_CONFIG_FILE, 'utf8'));
+    return Object.assign({}, EXPLAIN_DEFAULTS, raw);
+  } catch {
+    return Object.assign({}, EXPLAIN_DEFAULTS);
+  }
+}
+
+const HOTSPOT_FILE = path.join(DATA, 'hotspots.json');
+const HOTSPOT_WINDOW_MS = 4 * 60 * 60 * 1000; // 每轮处理 4 小时的消息
+const HOTSPOT_MIN_MSGS = 8;                   // 窗口内消息少于此数直接跳过（不调模型）
+const HOTSPOT_MAX_FEED = 300;                 // 喂给模型的消息上限（超过均匀抽样）
+const HOTSPOT_INTERVAL_MS = 4 * 60 * 60 * 1000;
+const HOTSPOT_FIRST_DELAY_MS = 90 * 1000;     // 启动后 90 秒跑第一轮
+
+let hotspotState = null;
+let hotspotTimer = null;
+
+function loadHotspotState() {
+  const fallback = {
+    cursorIdx: 0,        // 已总结到的消息下标（下一个窗口从这里开始）
+    running: false,
+    finished: false,     // 已到记录末尾
+    windowsDone: 0,
+    skippedWindows: 0,
+    lastRunAt: null,
+    lastError: '',
+    nextRunAt: null
+  };
+  try {
+    const raw = JSON.parse(fs.readFileSync(HOTSPOT_STATE_FILE, 'utf8'));
+    return Object.assign(fallback, raw, { running: false }); // 重启后 running 复位
+  } catch {
+    return fallback;
+  }
+}
+
+function saveHotspotState() {
+  try {
+    fs.mkdirSync(DATA, { recursive: true });
+    fs.writeFileSync(HOTSPOT_STATE_FILE, JSON.stringify(hotspotState, null, 2));
+  } catch (e) {
+    console.warn('  热点状态保存失败：' + e.message);
+  }
+}
+
+function loadHotspots() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(HOTSPOT_FILE, 'utf8'));
+    return Array.isArray(raw.records) ? raw.records : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveHotspots(records) {
+  try {
+    fs.mkdirSync(DATA, { recursive: true });
+    fs.writeFileSync(HOTSPOT_FILE, JSON.stringify({ v: 1, records }, null, 2));
+  } catch (e) {
+    console.warn('  热点记录保存失败：' + e.message);
+  }
+}
+
+function clockOf(ms) {
+  const d = new Date(ms);
+  const p = (n) => (n < 10 ? '0' + n : '' + n);
+  return p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+}
+
+/** 从模型回复里抠 JSON（容忍 ``` 围栏与前后杂文） */
+function extractJson(text) {
+  const s = String(text || '');
+  const fence = s.match(/```(?:json)?\s*([\s\S]*?)```/);
+  const body = fence ? fence[1] : s;
+  const start = body.indexOf('{');
+  const end = body.lastIndexOf('}');
+  if (start < 0 || end <= start) throw new Error('回复里没有 JSON');
+  return JSON.parse(body.slice(start, end + 1));
+}
+
+/** 一轮热点挖掘：取游标后的 4 小时窗口，让模型判定热点，有则生成记录 */
+async function runHotspotCycle() {
+  hotspotState.running = true;
+  hotspotState.lastRunAt = Date.now();
+  hotspotState.lastError = '';
+  saveHotspotState();
+
+  try {
+    if (!session || !session.conversation || !session.conversation.messages.length) {
+      hotspotState.lastError = '还没有导入会话，等待导入后自动开始。';
+      return;
+    }
+    if (hotspotState.finished) return;
+
+    const all = session.conversation.messages;
+    let start = Math.min(hotspotState.cursorIdx, all.length);
+    if (start >= all.length) {
+      hotspotState.finished = true;
+      hotspotState.nextRunAt = null;
+      return;
+    }
+
+    const windowStartTs = all[start].ts || 0;
+    const windowEndTs = windowStartTs + HOTSPOT_WINDOW_MS;
+    let end = start;
+    while (end < all.length && (all[end].ts || 0) < windowEndTs) end++;
+
+    // 窗口太冷清：跳过（不调模型，游标照常推进）
+    if (end - start < HOTSPOT_MIN_MSGS) {
+      hotspotState.cursorIdx = end;
+      hotspotState.skippedWindows += 1;
+      hotspotState.windowsDone += 1;
+      console.log('  [热点] ' + clockOf(windowStartTs) + ' 时段消息不足 ' + HOTSPOT_MIN_MSGS + ' 条，跳过');
+      return;
+    }
+
+    // 组样本：每条带全局编号（锚点用），超过上限均匀抽样
+    const count = end - start;
+    let picks = [];
+    if (count <= HOTSPOT_MAX_FEED) {
+      for (let i = start; i < end; i++) picks.push(i);
+    } else {
+      for (let i = 0; i < HOTSPOT_MAX_FEED; i++) {
+        picks.push(start + Math.floor((i * count) / HOTSPOT_MAX_FEED));
+      }
+      picks = [...new Set(picks)].sort((a, b) => a - b);
+    }
+    const lines = picks.map((i) => {
+      const m = all[i];
+      const d = new Date(m.ts || 0);
+      const hm = (d.getHours() < 10 ? '0' : '') + d.getHours() + ':' + (d.getMinutes() < 10 ? '0' : '') + d.getMinutes();
+      return '[' + i + '] ' + hm + ' ' + (m.sender || '未知') + ': ' + (m.text || '').replace(/\s+/g, ' ').slice(0, 120);
+    }).filter((l) => !/^(\[\d+\] \d\d:\d\d [^:]*: )$/.test(l)); // 去掉无文字的
+
+    if (!lines.length) {
+      hotspotState.cursorIdx = end;
+      hotspotState.skippedWindows += 1;
+      hotspotState.windowsDone += 1;
+      return;
+    }
+
+    const cfg = loadExplainConfig();
+    const sys = '你是群聊热点编辑。用户给你一个时段的群消息（每行 [编号] 时间 发送者: 内容），请判断其中有没有值得记录的热点话题。热点标准：多人参与、有信息量、有争议、或讨论持续超过几轮的话题；日常问好、表情包刷屏、单条闲聊不算。'
+      + '有热点就输出 JSON：{"skip":false,"hotspots":[{"title":"短语标题","summary":"2-3 句概括谁说了什么、讨论到什么结论","anchor":<最有代表性的那条消息的编号>,"heat":1到5的整数}]}，每个时段最多 5 个热点。'
+      + '没有热点就输出 {"skip":true,"reason":"一句话说明为什么没有"}。只输出 JSON，不要其他文字。';
+    const user = '本时段共 ' + count + ' 条消息（' + clockOf(windowStartTs) + ' 到 ' + clockOf(windowEndTs) + '）'
+      + (count > picks.length ? '，以下为均匀抽样 ' + picks.length + ' 条：' : '，全部消息如下：') + '\n\n' + lines.join('\n');
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 120000);
+    let result = null;
+    try {
+      const apiRes = await fetch(cfg.baseUrl.replace(/\/$/, '') + '/chat/completions', {
+        method: 'POST',
+        headers: Object.assign(
+          { 'Content-Type': 'application/json' },
+          cfg.apiKey ? { 'Authorization': 'Bearer ' + cfg.apiKey } : {}
+        ),
+        body: JSON.stringify({
+          model: cfg.model,
+          messages: [
+            { role: 'system', content: sys },
+            { role: 'user', content: user }
+          ],
+          max_tokens: 1200,
+          temperature: 0.3
+        }),
+        signal: controller.signal
+      });
+      if (!apiRes.ok) throw new Error('模型返回 ' + apiRes.status);
+      const data = await apiRes.json();
+      const text = data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
+      result = extractJson(text);
+    } finally {
+      clearTimeout(timer);
+    }
+
+    const record = {
+      id: 'hs-' + windowStartTs + '-' + start,
+      windowStart: windowStartTs,
+      windowEnd: windowEndTs,
+      windowLabel: clockOf(windowStartTs) + ' ~ ' + clockOf(windowEndTs),
+      startIdx: start,
+      endIdx: end,
+      messageCount: count,
+      sampled: picks.length < count,
+      generatedAt: Date.now(),
+      model: cfg.model
+    };
+
+    if (result && result.skip) {
+      record.skipped = true;
+      record.reason = String(result.reason || '本时段没有值得记录的热点');
+      hotspotState.skippedWindows += 1;
+      console.log('  [热点] ' + record.windowLabel + ' 无热点（' + record.reason + '）');
+    } else if (result && Array.isArray(result.hotspots) && result.hotspots.length) {
+      record.hotspots = result.hotspots.slice(0, 5).map((h) => {
+        // 锚点校验：必须是窗口范围内的有效编号
+        let anchorIdx = Number(h.anchor);
+        if (!Number.isInteger(anchorIdx) || anchorIdx < start || anchorIdx >= end) {
+          anchorIdx = Math.floor((start + end) / 2);
+        }
+        const am = all[anchorIdx] || {};
+        return {
+          title: String(h.title || '热点').slice(0, 60),
+          summary: String(h.summary || '').slice(0, 400),
+          heat: Math.max(1, Math.min(5, Number(h.heat) || 3)),
+          anchorIdx: anchorIdx,
+          anchorId: am.id || null,
+          anchorTime: clockOf(am.ts || windowStartTs),
+          anchorSender: am.sender || '',
+          anchorText: (am.text || '').slice(0, 120)
+        };
+      });
+      console.log('  [热点] ' + record.windowLabel + ' 挖到 ' + record.hotspots.length + ' 个热点');
+    } else {
+      throw new Error('模型回复里没有可用内容');
+    }
+
+    const records = loadHotspots();
+    records.unshift(record);
+    saveHotspots(records.slice(0, 400));
+    hotspotState.cursorIdx = end;
+    hotspotState.windowsDone += 1;
+    if (end >= all.length) {
+      hotspotState.finished = true;
+      hotspotState.nextRunAt = null;
+      console.log('  [热点] 已总结到记录末尾，自动挖掘结束。');
+    }
+  } catch (e) {
+    hotspotState.lastError = e.name === 'AbortError' ? '模型响应超时（120 秒）' : (e.message || '挖掘失败');
+    console.warn('  [热点] 本轮失败：' + hotspotState.lastError + '（游标未推进，下轮重试）');
+  } finally {
+    hotspotState.running = false;
+    scheduleNextHotspotRun();
+    saveHotspotState();
+  }
+}
+
+function scheduleNextHotspotRun() {
+  if (hotspotTimer) clearTimeout(hotspotTimer);
+  hotspotTimer = null;
+  if (!session || !session.conversation || !session.conversation.messages.length) return;
+  if (hotspotState.finished) return;
+  hotspotState.nextRunAt = Date.now() + HOTSPOT_INTERVAL_MS;
+  hotspotTimer = setTimeout(() => {
+    hotspotTimer = null;
+    if (!hotspotState.running) runHotspotCycle();
+  }, HOTSPOT_INTERVAL_MS);
+}
+
+function triggerHotspotCycle() {
+  if (hotspotTimer) { clearTimeout(hotspotTimer); hotspotTimer = null; }
+  if (hotspotState.running) return;
+  runHotspotCycle();
+}
+
+function startHotspotScheduler() {
+  hotspotState = loadHotspotState();
+  // 启动后稍等片刻跑第一轮（给导入/恢复留时间）；会话未导入时调度器空转
+  setTimeout(() => {
+    if (!hotspotState.running && !hotspotState.finished) runHotspotCycle();
+  }, HOTSPOT_FIRST_DELAY_MS);
 }
 
 const server = http.createServer(async (req, res) => {
@@ -977,4 +1269,5 @@ ensureAvatars();
 if (restoreSession()) {
   console.log('  已恢复上次导入：' + session.conversation.title + '（' + session.conversation.total + ' 条）');
 }
+startHotspotScheduler();
 server.listen(listenPort, '127.0.0.1');

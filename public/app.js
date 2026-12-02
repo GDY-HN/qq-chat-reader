@@ -1411,6 +1411,97 @@
       if (dom.explainSheet.close) dom.explainSheet.close();
     });
 
+    /* ---- 热点时间线面板 ---- */
+    var hotspotPollTimer = null;
+    function hotspotClock(ms) {
+      var d = new Date(ms);
+      var p = function (n) { return n < 10 ? '0' + n : '' + n; };
+      return p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+    }
+    function renderHotspotPanel(data) {
+      var st = data.state || {};
+      var records = data.records || [];
+      var lines = [];
+      if (!state.conversation) {
+        lines.push('还没有导入会话。');
+      } else if (st.running) {
+        lines.push('正在挖掘当前时段…（几秒到两分钟，看模型速度）');
+      } else if (st.finished) {
+        lines.push('整份记录已总结完，共 ' + (st.windowsDone || 0) + ' 段（其中 ' + (st.skippedWindows || 0) + ' 段无热点已跳过）。');
+      } else {
+        lines.push('已总结 ' + (st.windowsDone || 0) + ' 段，其中 ' + (st.skippedWindows || 0) + ' 段无热点跳过。');
+        if (st.nextRunAt) lines.push('下次自动挖掘：' + hotspotClock(st.nextRunAt));
+      }
+      if (st.lastError) lines.push('上次出错：' + st.lastError);
+      dom.hotspotStatus.textContent = lines.join(' ');
+      dom.btnHotspotRun.disabled = !!st.running;
+
+      dom.hotspotList.textContent = '';
+      if (!records.length) {
+        dom.hotspotList.appendChild(el('p', { class: 'hotspot-empty', text: st.running ? '挖掘中，稍等片刻…' : '还没有记录。' }));
+        return;
+      }
+      records.forEach(function (rec) {
+        if (rec.skipped) {
+          dom.hotspotList.appendChild(el('p', { class: 'hotspot-skiprow', text: '· ' + (rec.windowLabel || '') + ' 无热点：' + (rec.reason || '') }));
+          return;
+        }
+        var box = el('div', { class: 'hotspot-window' });
+        box.appendChild(el('div', { class: 'hotspot-window-head', text: rec.windowLabel + '（' + rec.messageCount + ' 条消息）' }));
+        (rec.hotspots || []).forEach(function (h) {
+          var item = el('div', { class: 'hotspot-item' });
+          var head = el('div', { class: 'hotspot-item-head' });
+          head.appendChild(el('span', { class: 'hotspot-heat heat-' + h.heat, text: '热度 ' + h.heat }));
+          head.appendChild(el('span', { class: 'hotspot-title', text: h.title }));
+          item.appendChild(head);
+          item.appendChild(el('p', { class: 'hotspot-summary', text: h.summary }));
+          var foot = el('div', { class: 'hotspot-item-foot' });
+          foot.appendChild(el('span', { class: 'hotspot-anchor-time', text: (h.anchorSender ? h.anchorSender + ' · ' : '') + h.anchorTime }));
+          var jump = el('button', { class: 'btn btn-ghost btn-small', type: 'button', text: '跳到讨论' });
+          jump.addEventListener('click', function () {
+            if (dom.hotspotSheet.close) dom.hotspotSheet.close();
+            jumpToIndex(h.anchorIdx, h.anchorId).then(function (node) {
+              if (node) node.scrollIntoView({ block: 'center' });
+            });
+          });
+          foot.appendChild(jump);
+          item.appendChild(foot);
+          box.appendChild(item);
+        });
+        dom.hotspotList.appendChild(box);
+      });
+    }
+    async function refreshHotspotPanel() {
+      try {
+        var r = await (await fetch('/api/hotspots')).json();
+        if (r && r.ok) renderHotspotPanel(r);
+      } catch (e) {
+        dom.hotspotStatus.textContent = '读不到热点（' + ((e && e.message) || '网络错误') + '）。直开文件时此功能不可用。';
+      }
+    }
+    function openHotspotPanel() {
+      if (dom.hotspotSheet.showModal) dom.hotspotSheet.showModal();
+      refreshHotspotPanel();
+      if (hotspotPollTimer) clearInterval(hotspotPollTimer);
+      hotspotPollTimer = setInterval(function () {
+        if (!dom.hotspotSheet.open) {
+          clearInterval(hotspotPollTimer);
+          hotspotPollTimer = null;
+          return;
+        }
+        refreshHotspotPanel();
+      }, 4000);
+    }
+    if (dom.btnHotspots) dom.btnHotspots.addEventListener('click', openHotspotPanel);
+    if (dom.btnHotspotRun) dom.btnHotspotRun.addEventListener('click', async function () {
+      dom.btnHotspotRun.disabled = true;
+      dom.hotspotStatus.textContent = '已提交，挖掘中…';
+      try { await fetch('/api/hotspots/run', { method: 'POST' }); } catch (e) { /* 面板轮询会显示错误 */ }
+    });
+    if (dom.btnCloseHotspots) dom.btnCloseHotspots.addEventListener('click', function () {
+      if (dom.hotspotSheet.close) dom.hotspotSheet.close();
+    });
+
     if (dom.searchInline) {
       var inlineTimer = null;
       dom.searchInline.addEventListener('input', function () {
@@ -1913,6 +2004,12 @@
     dom.cfgStatus = document.getElementById('cfgStatus');
     dom.btnSaveConfig = document.getElementById('btnSaveConfig');
     dom.btnCloseConfig = document.getElementById('btnCloseConfig');
+    dom.btnHotspots = document.getElementById('btnHotspots');
+    dom.hotspotSheet = document.getElementById('hotspotSheet');
+    dom.hotspotStatus = document.getElementById('hotspotStatus');
+    dom.hotspotList = document.getElementById('hotspotList');
+    dom.btnHotspotRun = document.getElementById('btnHotspotRun');
+    dom.btnCloseHotspots = document.getElementById('btnCloseHotspots');
     dom.searchView = document.getElementById('searchView');
     dom.searchQ = document.getElementById('searchQ');
     dom.searchType = document.getElementById('searchType');

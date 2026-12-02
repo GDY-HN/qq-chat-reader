@@ -19,6 +19,7 @@
     <button class="btn btn-ghost" id="btnBackToChat" type="button" aria-label="切回服务器上的群聊" hidden>切回群聊</button>
     <button class="btn btn-ghost" id="btnSkin" type="button" aria-label="切换外观">素净外观</button>
     <button class="btn btn-ghost" id="btnSample" type="button">载入示例</button>
+    <button class="btn btn-ghost" id="btnHotspots" type="button" aria-label="热点时间线">热点</button>
     <button class="btn btn-ghost" id="btnExplainSetup" type="button" aria-label="解读设置">解读设置</button>
     <button class="btn btn-primary" id="btnImport" type="button">导入聊天</button>
   </div>
@@ -146,6 +147,22 @@
         <button class="btn btn-primary" type="button" id="btnSaveConfig">保存</button>
         <button class="btn btn-ghost" type="button" id="btnCloseConfig">关闭</button>
       </div>
+    </div>
+  </div>
+</dialog>
+
+<!-- 热点时间线面板 -->
+<dialog class="sheet" id="hotspotSheet">
+  <div class="sheet-inner">
+    <h2 class="sheet-title">热点时间线</h2>
+    <div class="hotspot-box">
+      <p class="hotspot-note">每 4 小时把一段聊天记录交给模型掂量：有热点就记下来并给出跳转位置，没有热点就跳过。服务器开着才会自动挖掘；你也可以随时点「立即挖掘」手动推进一段。</p>
+      <div class="hotspot-status" id="hotspotStatus">加载中…</div>
+      <div class="sheet-actions">
+        <button class="btn btn-primary" type="button" id="btnHotspotRun">立即挖掘一段</button>
+        <button class="btn btn-ghost" type="button" id="btnCloseHotspots">关闭</button>
+      </div>
+      <div class="hotspot-list" id="hotspotList"></div>
     </div>
   </div>
 </dialog>

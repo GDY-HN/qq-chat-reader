@@ -361,6 +361,23 @@ class CDP {
     check('S11 真模型解释返回（或明确报错）', modelOk);
     await cdp.shot('12-qce-explain');
     await cdp.eval(`document.querySelectorAll(".msg-item")[3].querySelector('[data-action="toggle-explain"]').click()`);
+
+    /* S12  热点时间线面板 */
+    await cdp.eval('document.getElementById("btnHotspots").click()');
+    await sleep(1200);
+    check('S12 热点面板打开', await cdp.eval('document.getElementById("hotspotSheet").open === true'));
+    check('S12 状态行渲染', await cdp.eval(`(() => {
+      const t = document.getElementById('hotspotStatus').textContent;
+      return !!t && !/加载中/.test(t);
+    })()`));
+    const hsCount = await cdp.eval('document.querySelectorAll(".hotspot-window").length + document.querySelectorAll(".hotspot-skiprow").length');
+    check('S12 热点记录渲染（有记录或空态均可，不报错）', await cdp.eval(`(() => {
+      const list = document.getElementById('hotspotList');
+      return !!list && (list.children.length > 0);
+    })()`));
+    console.log('       热点窗口/跳过行数：' + hsCount);
+    await cdp.shot('13-hotspots');
+    await cdp.eval('document.getElementById("btnCloseHotspots").click()');
   }
 
   
