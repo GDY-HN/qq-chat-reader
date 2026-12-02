@@ -25,7 +25,11 @@ const SearchCore = require('./public/search-core.js');
 const { findDefaultZip, unpackAvatars, countAvatars } = require('./lib/avatar-unpack.js');
 
 const PUBLIC = path.join(__dirname, 'public');
-const DATA = path.join(__dirname, 'data');
+// data 目录可隔离：--data-dir <path> 用于回归测试等场景，避免污染真实数据
+const DATA = (() => {
+  const i = process.argv.indexOf('--data-dir');
+  return i >= 0 && process.argv[i + 1] ? path.resolve(process.argv[i + 1]) : path.join(__dirname, 'data');
+})();
 const AVATARS = path.join(DATA, 'avatars');
 const DEFAULT_PORT = 4173;
 const MAX_PORT_TRIES = 20;

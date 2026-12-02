@@ -13,7 +13,21 @@ const path = require('path');
 const os = require('os');
 
 const PORT = 9333;
-const BASE = 'http://127.0.0.1:4173/';
+// 回归用自己的隔离服务实例：独立端口 + 独立 data 目录，不再读写真实 data/
+// （以前直接打 4173 真实服务，S5/S9 的导入场景会把真实热点游标清零）
+const CHECK_PORT = 4178;
+const CHECK_DATA = path.join(__dirname, '..', '_tmp', 'check-data');
+fs.rmSync(CHECK_DATA, { recursive: true, force: true });
+fs.mkdirSync(CHECK_DATA, { recursive: true });
+// 头像目录借用真实数据（只读）：junction 在 Windows 上不需要管理员权限
+fs.symlinkSync(path.join(__dirname, '..', 'data', 'avatars'), path.join(CHECK_DATA, 'avatars'), 'junction');
+const serverProc = spawn(process.execPath, [
+  path.join(__dirname, '..', 'server.js'),
+  '--port', String(CHECK_PORT),
+  '--data-dir', CHECK_DATA
+], { stdio: 'ignore' });
+process.on('exit', () => { try { serverProc.kill(); } catch {} });
+const BASE = 'http://127.0.0.1:' + CHECK_PORT + '/';
 const EDGE_CANDIDATES = [
   'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
   'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
@@ -100,6 +114,11 @@ class CDP {
 /* ---------------- 主流程 ---------------- */
 
 (async () => {
+  // 等隔离服务实例就绪再开浏览器
+  await waitFor(async () => {
+    try { return (await fetch(BASE + 'api/status')).ok; } catch { return false; }
+  }, 15000, '隔离服务实例就绪');
+
   const exe = findBrowser();
   const profile = path.join(os.tmpdir(), 'qqcr-edge-' + Date.now());
   const child = spawn(exe, [
