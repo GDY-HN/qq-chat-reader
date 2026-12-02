@@ -29,6 +29,7 @@
     renderCursor: 0,
     viewOffset: 0,   // 窗口起点：远程会话 messages[0] 对应的全局 index（按天跳转/深页定位的基础）
     dayMode: null,   // { day, dayStart, dayTotal, prevDay, nextDay } —— 远程会话的按天浏览游标
+    explainCache: Object.create(null), // 模型解读缓存：msgId -> 解释文本（重绘语音区时不丢）
     renderPrev: null,
     loadingMore: false,
     exhausted: false,
@@ -279,8 +280,10 @@
 
   /* ---------------- 渲染：解释区 ---------------- */
 
-  function buildExplanation(msg) {
-    var data = explainFor(msg);
+  function buildExplanation(msg, modelText) {
+    var data = (modelText || state.explainCache[msg.id])
+      ? { text: modelText || state.explainCache[msg.id], sample: false, placeholder: false, model: true }
+      : explainFor(msg);
     var box = el('div', { class: 'explain', dataset: { explainFor: msg.id } });
     if (!data) {
       box.appendChild(el('p', { class: 'explain-text', text: '暂时没有拿到解释，可以再点一次「讲讲这句」重试。' }));
@@ -290,6 +293,7 @@
     box.appendChild(el('div', { class: 'explain-head' }, [
       el('span', { class: 'explain-label', text: '解释' }),
       data.sample ? el('span', { class: 'badge', text: '示例解释 · 非 AI 生成' }) : null,
+      data.model ? el('span', { class: 'badge', text: '模型解读' }) : null,
       data.placeholder ? el('span', { class: 'badge badge-quiet', text: '未接入模型' }) : null
     ]));
 
@@ -1177,6 +1181,7 @@
     };
     state.viewOffset = 0;
     state.dayMode = null;
+    state.explainCache = Object.create(null);
     state.openIds = Object.create(null);
     stopSpeak();
     state.speakError = '';
@@ -1234,6 +1239,7 @@
         nextDay: page.nextDay
       } : null;
       state.openIds = Object.create(null);
+      state.explainCache = Object.create(null);
       stopSpeak();
       state.speakError = '';
 
@@ -1315,6 +1321,7 @@
     };
     state.viewOffset = 0;
     state.dayMode = null;
+    state.explainCache = Object.create(null);
     dom.report.hidden = true;
     ensureSentinel();
     fullRender();
@@ -1358,6 +1365,52 @@
     if (dom.btnRunSearch) dom.btnRunSearch.addEventListener('click', function () { runSearch(true); });
     if (dom.btnClearSearch) dom.btnClearSearch.addEventListener('click', clearSearchFilters);
     if (dom.btnBackToSearch) dom.btnBackToSearch.addEventListener('click', backToSearch);
+    /* ---- 解读设置面板 ---- */
+    function openExplainSetup() {
+      dom.cfgStatus.textContent = '';
+      dom.cfgApiKey.value = '';
+      dom.cfgApiKey.placeholder = '加载中…';
+      if (dom.explainSheet.showModal) dom.explainSheet.showModal();
+      fetch('/api/explain-config').then(function (r) { return r.json(); }).then(function (d) {
+        if (!d || !d.ok) { dom.cfgStatus.textContent = '读不到配置（直开文件时不可用）。'; return; }
+        dom.cfgBaseUrl.value = d.baseUrl || '';
+        dom.cfgModel.value = d.model || '';
+        dom.cfgApiKey.placeholder = d.hasKey ? '已保存（尾号 ' + d.keyTail + '），留空不改动' : '还没填 Key，去 Magpie 设置页复制';
+      }).catch(function () {
+        dom.cfgStatus.textContent = '读不到配置（没有服务器时不可用）。';
+      });
+    }
+    function saveExplainSetup() {
+      var payload = {
+        baseUrl: dom.cfgBaseUrl.value,
+        model: dom.cfgModel.value
+      };
+      var key = dom.cfgApiKey.value.trim();
+      if (key === '-') payload.apiKey = ''; // 显式清除
+      else if (key) payload.apiKey = key;
+      dom.cfgStatus.textContent = '保存中…';
+      fetch('/api/explain-config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      }).then(function (r) { return r.json(); }).then(function (d) {
+        if (d && d.ok) {
+          dom.cfgStatus.textContent = '已保存。现在可以点「讲讲这句”试试。';
+          dom.cfgApiKey.value = '';
+          dom.cfgApiKey.placeholder = d.hasKey ? '已保存，留空不改动' : '尚未填 Key';
+        } else {
+          dom.cfgStatus.textContent = '保存失败：' + ((d && d.error) || '未知错误');
+        }
+      }).catch(function (e) {
+        dom.cfgStatus.textContent = '保存失败：' + ((e && e.message) || '网络错误');
+      });
+    }
+    if (dom.btnExplainSetup) dom.btnExplainSetup.addEventListener('click', openExplainSetup);
+    if (dom.btnSaveConfig) dom.btnSaveConfig.addEventListener('click', saveExplainSetup);
+    if (dom.btnCloseConfig) dom.btnCloseConfig.addEventListener('click', function () {
+      if (dom.explainSheet.close) dom.explainSheet.close();
+    });
+
     if (dom.searchInline) {
       var inlineTimer = null;
       dom.searchInline.addEventListener('input', function () {
@@ -1663,7 +1716,7 @@
     showReport({ kind: 'info', lines: ['已到 ' + day + '。往下滚继续读，翻完这天自动接下一天；滚到顶点回看前一天。'] });
   }
 
-  function toggleExplain(msgId, btn) {
+  async function toggleExplain(msgId, btn) {
     if (state.openIds[msgId]) {
       delete state.openIds[msgId];
       if (state.speakingId === msgId) stopSpeak();
@@ -1680,8 +1733,71 @@
     var hostEl = btn.closest('.msg-item').querySelector('[data-explain-host]');
     if (hostEl && msg) {
       hostEl.textContent = '';
-      hostEl.appendChild(buildExplanation(msg));
+      // 示例消息：手工解释，同步渲染
+      if (msg.isSample && window.ChatSample && window.ChatSample.getExplanation(msg.id)) {
+        hostEl.appendChild(buildExplanation(msg));
+        return;
+      }
+      // 其余：真模型异步解释
+      hostEl.appendChild(buildExplanationLoading());
+      var r;
+      try {
+        var payload = { msgId: msgId };
+        if (!isRemote(state.conversation)) {
+          // 本地会话：直接传文本与上下文
+          var conv = state.conversation;
+          var idx = -1;
+          for (var i = 0; i < conv.messages.length; i++) { if (conv.messages[i].id === msgId) { idx = i; break; } }
+          payload = { text: msg.text || '', sender: msg.sender || '', context: [] };
+          if (idx >= 0) {
+            for (var j = Math.max(0, idx - 2); j <= Math.min(conv.messages.length - 1, idx + 2); j++) {
+              if (j === idx) continue;
+              var c = conv.messages[j];
+              if (c && c.text) payload.context.push((c.sender || '') + ': ' + c.text.slice(0, 160));
+            }
+          }
+        }
+        r = await (await fetch('/api/explain', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        })).json();
+      } catch (e) {
+        r = { ok: false, error: (e && e.message) || '网络错误' };
+      }
+      // 展开状态可能已被用户收起
+      if (!state.openIds[msgId]) return;
+      hostEl.textContent = '';
+      if (r && r.ok) {
+        state.explainCache[msgId] = r.text;
+        hostEl.appendChild(buildExplanation({ id: msgId }, r.text));
+      } else {
+        hostEl.appendChild(buildExplanationError(r, msgId));
+      }
     }
+  }
+
+  function buildExplanationLoading() {
+    var box = el('div', { class: 'explain is-loading' });
+    box.appendChild(el('div', { class: 'explain-head' }, [
+      el('span', { class: 'explain-label', text: '解释' }),
+      el('span', { class: 'badge badge-quiet', text: '模型解读中…' })
+    ]));
+    box.appendChild(el('p', { class: 'explain-text is-placeholder', text: '正在把这句话发给模型，等它回话…' }));
+    return box;
+  }
+
+  function buildExplanationError(r, msgId) {
+    var box = el('div', { class: 'explain is-error-box' });
+    var lines = ['没拿到解释：' + ((r && r.error) || '未知原因')];
+    if (r && r.needConfig) {
+      lines.push('点顶栏「解读设置」填一次模型网关的 Key 就能用。');
+    } else {
+      lines.push('可以再点一次「讲讲这句」重试。');
+    }
+    box.appendChild(el('div', { class: 'explain-head' }, [el('span', { class: 'explain-label', text: '解释' }), el('span', { class: 'badge badge-quiet', text: '失败' })]));
+    box.appendChild(el('p', { class: 'explain-text is-placeholder', text: lines.join(' ')}));
+    return box;
   }
 
   /**
@@ -1724,6 +1840,7 @@
         nextDay: page.nextDay
       } : null;
       state.openIds = Object.create(null);
+      state.explainCache = Object.create(null);
       stopSpeak();
       state.speakError = '';
       dom.report.hidden = true;
@@ -1788,6 +1905,14 @@
     dom.dayJumpDate = document.getElementById('dayJumpDate');
     dom.searchInline = document.getElementById('searchInline');
     dom.btnSearch = document.getElementById('btnSearch');
+    dom.btnExplainSetup = document.getElementById('btnExplainSetup');
+    dom.explainSheet = document.getElementById('explainSheet');
+    dom.cfgBaseUrl = document.getElementById('cfgBaseUrl');
+    dom.cfgModel = document.getElementById('cfgModel');
+    dom.cfgApiKey = document.getElementById('cfgApiKey');
+    dom.cfgStatus = document.getElementById('cfgStatus');
+    dom.btnSaveConfig = document.getElementById('btnSaveConfig');
+    dom.btnCloseConfig = document.getElementById('btnCloseConfig');
     dom.searchView = document.getElementById('searchView');
     dom.searchQ = document.getElementById('searchQ');
     dom.searchType = document.getElementById('searchType');

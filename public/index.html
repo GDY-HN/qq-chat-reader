@@ -19,6 +19,7 @@
     <button class="btn btn-ghost" id="btnBackToChat" type="button" aria-label="切回服务器上的群聊" hidden>切回群聊</button>
     <button class="btn btn-ghost" id="btnSkin" type="button" aria-label="切换外观">素净外观</button>
     <button class="btn btn-ghost" id="btnSample" type="button">载入示例</button>
+    <button class="btn btn-ghost" id="btnExplainSetup" type="button" aria-label="解读设置">解读设置</button>
     <button class="btn btn-primary" id="btnImport" type="button">导入聊天</button>
   </div>
 </header>
@@ -126,6 +127,24 @@
       <div class="sheet-actions">
         <button class="btn btn-ghost" type="button" id="btnRefreshExports">重新扫描</button>
         <button class="btn btn-ghost" type="button" id="btnCloseExport">关闭</button>
+      </div>
+    </div>
+  </div>
+</dialog>
+
+<!-- 解读设置面板 -->
+<dialog class="sheet" id="explainSheet">
+  <div class="sheet-inner">
+    <h2 class="sheet-title">解读设置（讲讲这句）</h2>
+    <div class="explain-setup">
+      <p class="explain-setup-note">把「讲讲这句」接上一个 OpenAI 兼容的模型网关。默认指向本机 Magpie 网关（127.0.0.1:3425，通常开箱即用，无需填 Key）；如果换别的网关，把地址、模型名和 Key 填进来。聊天内容会把被点选的那句话（没划选就整条）加前后各两条发给所配模型服务。</p>
+      <label class="setup-field"><span>接口地址</span><input type="text" id="cfgBaseUrl" spellcheck="false"></label>
+      <label class="setup-field"><span>模型名</span><input type="text" id="cfgModel" spellcheck="false"></label>
+      <label class="setup-field"><span>API Key</span><input type="password" id="cfgApiKey" placeholder="已填过则留空不改，填 - 清除"></label>
+      <p class="setup-status" id="cfgStatus"></p>
+      <div class="sheet-actions">
+        <button class="btn btn-primary" type="button" id="btnSaveConfig">保存</button>
+        <button class="btn btn-ghost" type="button" id="btnCloseConfig">关闭</button>
       </div>
     </div>
   </div>

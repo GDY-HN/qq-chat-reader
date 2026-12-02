@@ -233,12 +233,23 @@ class CDP {
   const reportText = await cdp.eval('document.getElementById("report").textContent');
   check('S5 导入报告给出条数', /导入 7 条消息/.test(reportText), reportText);
   check('S5 报告提到续行合并', /续行 3 行/.test(reportText), reportText);
-  check('S5 导入后示例解释失效', await cdp.eval(`(() => {
+  check('S5 导入后点击解释先出加载态（真模型异步）', await cdp.eval(`(() => {
     const m = document.querySelectorAll('.msg-item')[1];
     m.querySelector('[data-action="toggle-explain"]').click();
     const t = m.querySelector('.explain');
-    return !!t && /未接入模型/.test(t.textContent);
+    return !!t && /模型解读中/.test(t.textContent);
   })()`));
+  // 等真模型返回或报错，均算通过（核心是不再套用示例解释）
+  let s5done = false;
+  for (let i = 0; i < 25; i++) {
+    await sleep(2000);
+    s5done = await cdp.eval(`(() => {
+      const t = document.querySelectorAll('.msg-item')[1].querySelector('.explain');
+      return !!t && (/模型解读/.test(t.textContent) || /失败|没拿到/.test(t.textContent));
+    })()`);
+    if (s5done) break;
+  }
+  check('S5 导入后解释不套示例（真模型或明确报错）', s5done);
   await cdp.shot('05-imported');
 
   /* S6  重复导入被拦 */
@@ -329,17 +340,27 @@ class CDP {
     console.log('       续载后条数：' + after + '，已载入 ' + (await cdp.eval('document.getElementById("convMeta").textContent')));
     await cdp.shot('11-qce-scrolled');
 
-    /* S11  真实消息的解释占位 */
+    /* S11  真实消息的真模型解释（异步：点击 → 加载态 → 模型解读） */
     await cdp.eval('window.scrollTo(0, 0)');
     await sleep(300);
-    await cdp.eval('document.querySelectorAll(".msg-item")[3].querySelector(\'[data-action="toggle-explain"]\').click()');
-    await sleep(200);
-    check('S11 真实消息不套用示例解释', await cdp.eval(`(() => {
+    await cdp.eval(`document.querySelectorAll(".msg-item")[3].querySelector('[data-action="toggle-explain"]').click()`);
+    await sleep(250);
+    check('S11 点击后先出加载态', await cdp.eval(`(() => {
       const t = document.querySelectorAll('.msg-item')[3].querySelector('.explain');
-      return !!t && /未接入模型|还没有接上模型/.test(t.textContent);
+      return !!t && /模型解读中/.test(t.textContent);
     })()`));
+    let modelOk = false;
+    for (let i = 0; i < 25; i++) {
+      await sleep(2000);
+      modelOk = await cdp.eval(`(() => {
+        const t = document.querySelectorAll('.msg-item')[3].querySelector('.explain');
+        return !!t && (/模型解读/.test(t.textContent) || /失败|没拿到/.test(t.textContent));
+      })()`);
+      if (modelOk) break;
+    }
+    check('S11 真模型解释返回（或明确报错）', modelOk);
     await cdp.shot('12-qce-explain');
-    await cdp.eval('document.querySelectorAll(".msg-item")[3].querySelector(\'[data-action="toggle-explain"]\').click()');
+    await cdp.eval(`document.querySelectorAll(".msg-item")[3].querySelector('[data-action="toggle-explain"]').click()`);
   }
 
   

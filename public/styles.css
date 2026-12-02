@@ -993,7 +993,7 @@ body[data-skin="qq"] .topbar { background: var(--surface); }
   background: color-mix(in srgb, var(--text) 6%, transparent);
 }
 
- .search-inline {
+  .search-inline {
   height: 30px;
   width: 160px;
   padding: 0 10px;
@@ -1005,6 +1005,25 @@ body[data-skin="qq"] .topbar { background: var(--surface); }
   font-size: 12.5px;
   outline: none;
 }
+
+.explain-setup { display: grid; gap: 10px; padding: 4px 2px; }
+.explain-setup-note { font-size: 12px; color: #8a8274; line-height: 1.65; margin: 0 0 4px; }
+.setup-field { display: grid; gap: 4px; font-size: 12.5px; }
+.setup-field span { color: #8a8274; }
+.setup-field input {
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  outline: none;
+}
+.setup-field input:focus { border-color: #4a7dbd; }
+.setup-status { font-size: 12px; color: #4a7dbd; min-height: 1.4em; margin: 0; }
+.explain.is-error-box .explain-text { color: #a04a3a; }
 
 .search-inline:focus {
   border-color: color-mix(in srgb, var(--accent, #4a7dbd) 55%, var(--border));

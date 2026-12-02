@@ -707,6 +707,145 @@ async function handleApi(req, res, pathname, query) {
     return true;
   }
 
+  /* ---------------- 讲讲这句：真模型解释 ---------------- */
+
+  const EXPLAIN_CONFIG_FILE = path.join(DATA, 'explain-config.json');
+  const EXPLAIN_DEFAULTS = {
+    baseUrl: 'http://127.0.0.1:3425/v1',
+    model: 'auto/glm-5.3-flash',
+    apiKey: ''
+  };
+
+  function loadExplainConfig() {
+    try {
+      const raw = JSON.parse(fs.readFileSync(EXPLAIN_CONFIG_FILE, 'utf8'));
+      return Object.assign({}, EXPLAIN_DEFAULTS, raw);
+    } catch {
+      return Object.assign({}, EXPLAIN_DEFAULTS);
+    }
+  }
+
+  // 设置回显（脱敏）与保存
+  if (req.method === 'GET' && pathname === '/api/explain-config') {
+    const cfg = loadExplainConfig();
+    sendJson(res, 200, {
+      ok: true,
+      baseUrl: cfg.baseUrl,
+      model: cfg.model,
+      hasKey: !!cfg.apiKey,
+      keyTail: cfg.apiKey ? cfg.apiKey.slice(-4) : ''
+    });
+    return true;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/explain-config') {
+    const body = JSON.parse(await readBody(req, 64 * 1024));
+    const cfg = loadExplainConfig();
+    if (typeof body.baseUrl === 'string' && body.baseUrl.trim()) cfg.baseUrl = body.baseUrl.trim().replace(/\/$/, '');
+    if (typeof body.model === 'string' && body.model.trim()) cfg.model = body.model.trim();
+    if (typeof body.apiKey === 'string') cfg.apiKey = body.apiKey.trim(); // 允许清空；空串表示不动则前端不传
+    if (body.apiKey === null) delete cfg.apiKey;
+    fs.mkdirSync(DATA, { recursive: true });
+    fs.writeFileSync(EXPLAIN_CONFIG_FILE, JSON.stringify(cfg, null, 2));
+    sendJson(res, 200, { ok: true, hasKey: !!cfg.apiKey });
+    return true;
+  }
+
+  // 解释：POST { msgId } 或 { text, context:["说话人: 内容",...] }
+  if (req.method === 'POST' && pathname === '/api/explain') {
+    const body = JSON.parse(await readBody(req, 256 * 1024));
+    let targetText = '';
+    let targetSender = '';
+    const ctx = [];
+
+    if (body.msgId && session) {
+      const idx = session.indexById[body.msgId];
+      if (idx == null) {
+        sendJson(res, 200, { ok: false, error: '这条消息不在当前会话里。' });
+        return true;
+      }
+      const all = session.conversation.messages;
+      const m = all[idx];
+      targetText = (m.text || '').slice(0, 600);
+      targetSender = m.sender || '';
+      for (let i = Math.max(0, idx - 2); i < Math.min(all.length, idx + 3); i++) {
+        if (i === idx) continue;
+        const c = all[i];
+        if (!c.text) continue;
+        ctx.push((c.sender || '') + ': ' + c.text.slice(0, 160));
+      }
+      // 引用消息并入上下文
+      if (m.replyTo) {
+        const rid = typeof m.replyTo === 'string' ? m.replyTo : m.replyTo.id;
+        const rIdx = rid != null ? session.indexById[rid] : null;
+        if (rIdx != null) {
+          const r = all[rIdx];
+          if (r && r.text) ctx.unshift('[被引用] ' + (r.sender || '') + ': ' + r.text.slice(0, 200));
+        }
+      }
+    } else if (body.text) {
+      targetText = String(body.text).slice(0, 600);
+      targetSender = String(body.sender || '');
+      if (Array.isArray(body.context)) {
+        body.context.slice(0, 6).forEach((c) => ctx.push(String(c).slice(0, 160)));
+      }
+    } else {
+      sendJson(res, 200, { ok: false, error: '缺少 msgId 或 text。' });
+      return true;
+    }
+
+    if (!targetText.trim()) {
+      sendJson(res, 200, { ok: false, error: '这条消息没有文字内容（可能是图片/表情），暂不支持解释。' });
+      return true;
+    }
+
+    const cfg = loadExplainConfig();
+
+    const sys = '你是群聊助手，擅长解读网络用语、梗和圈内黑话。用户给你一条消息（在[要解释的消息]标记下）和它的上下文，请解释【这条消息本身】：字面意思、有没有梗或典故（有就简要说出处）、说话人想表达什么。用中文口语，2-4 句，不要客套不要复述原文。如果消息很短，结合上下文判断它在回应什么。如果内容平淡无梗，就直说这句话在语境里是什么意思，不要硬找梗。';
+    const user = (ctx.length ? '[上下文]\n' + ctx.join('\n') + '\n\n' : '')
+      + '[要解释的消息]' + (targetSender ? '(' + targetSender + ')' : '') + '\n' + targetText;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 45000);
+    try {
+      const apiRes = await fetch(cfg.baseUrl.replace(/\/$/, '') + '/chat/completions', {
+        method: 'POST',
+        headers: Object.assign(
+          { 'Content-Type': 'application/json' },
+          cfg.apiKey ? { 'Authorization': 'Bearer ' + cfg.apiKey } : {}
+        ),
+        body: JSON.stringify({
+          model: cfg.model,
+          messages: [
+            { role: 'system', content: sys },
+            { role: 'user', content: user }
+          ],
+          max_tokens: 300,
+          temperature: 0.4
+        }),
+        signal: controller.signal
+      });
+      clearTimeout(timer);
+      if (!apiRes.ok) {
+        const t = await apiRes.text().catch(() => '');
+        sendJson(res, 200, { ok: false, error: '模型返回 ' + apiRes.status + (t ? '：' + t.slice(0, 160) : '') });
+        return true;
+      }
+      const data = await apiRes.json();
+      const text = data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
+      if (!text) {
+        sendJson(res, 200, { ok: false, error: '模型没有返回内容。' });
+        return true;
+      }
+      sendJson(res, 200, { ok: true, text: String(text).trim(), model: cfg.model });
+    } catch (e) {
+      clearTimeout(timer);
+      const msg = e.name === 'AbortError' ? '模型响应超时（45 秒）。' : (e.message || '调用失败');
+      sendJson(res, 200, { ok: false, error: msg });
+    }
+    return true;
+  }
+
   return false;
 }
 
